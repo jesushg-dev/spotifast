@@ -13,6 +13,7 @@ pub mod library;
 pub mod login;
 mod lyrics;
 pub mod new_releases;
+pub mod notch;
 pub mod player_bar;
 mod prerelease;
 pub mod queue;
@@ -117,6 +118,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
     caption_buttons(ui, &app.palette, app.locale);
     fastframe_titlebar::resize(ui);
+    notch::show(app, ctx);
 }
 
 /// The main window's narrowest width with these panels open: their least

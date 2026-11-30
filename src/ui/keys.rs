@@ -63,6 +63,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             Key::B,
             Action::OpenUri("album".into()),
         );
+        key(
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            Key::L,
+            Action::ToggleLyricsNotch,
+        );
         // Cmd+Shift+Q is Log Out, taken by the window server.
         if cfg!(target_os = "macos") {
             key(Modifiers::COMMAND, Key::U, Action::ToggleQueuePanel);
