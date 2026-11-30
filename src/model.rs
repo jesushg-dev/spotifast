@@ -1382,6 +1382,7 @@ pub enum Action {
     ToggleMute,
     ToggleShuffle,
     CycleRepeat,
+    ToggleLyricsNotch,
     SetShuffle(bool),
     SetRepeat(crate::player::RepeatMode),
     AddToQueue {
