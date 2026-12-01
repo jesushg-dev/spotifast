@@ -1,0 +1,78 @@
+name: Sync Upstream & Build Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: "Merge upstream crmne/spotifast (main) before building"
+        type: boolean
+        default: true
+
+env:
+  CMAKE_GENERATOR: Ninja
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sync-and-build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync & test merge with upstream (crmne/spotifast)
+        if: ${{ inputs.sync_upstream != false }}
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/crmne/spotifast.git
+          git fetch upstream main
+          $ahead = [int](git rev-list --count HEAD..upstream/main)
+          Write-Host "New commits in upstream/main: $ahead"
+          if ($ahead -gt 0) {
+            git merge --no-edit upstream/main
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Merge conflict with upstream/main. Resolve locally with git status."
+              git merge --abort
+              exit 1
+            }
+          }
+
+      - name: Install Rust 1.98.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: GLEW for libprojectM (MilkDrop)
+        run: vcpkg install glew:x64-windows-static
+
+      - name: MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build official release (MilkDrop + Soloist + Lyrics Notch)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\spotifast.exe dist\spotifast.exe
+          Compress-Archive -Path dist\spotifast.exe -DestinationPath spotifast-windows-x64.zip -Force
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotifast-windows-x64
+          path: spotifast-windows-x64.zip
+          retention-days: 30
