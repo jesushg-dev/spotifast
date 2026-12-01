@@ -1920,6 +1920,7 @@ mod tests {
             artists: vec![ArtistRef {
                 id: None,
                 name: "Artist Name".into(),
+                uri: None,
             }],
             subtitle: String::new(),
             album_name: "Album".into(),

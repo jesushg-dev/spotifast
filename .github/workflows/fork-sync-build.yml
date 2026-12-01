@@ -70,14 +70,6 @@ jobs:
           Copy-Item target\x86_64-pc-windows-msvc\release\spotifast.exe, README.md, LICENSE, packaging\spotifast-portable.txt dist\portable\
           Compress-Archive -Path dist\portable\* -DestinationPath dist\spotifast-windows-x64.zip -Force
 
-      - name: Setup Ruby & native-packages
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-
-      - name: Install native-packages
-        run: gem install native-packages --version 0.11.0 --no-document
-
       - name: Build Windows Installer (.msi)
         shell: pwsh
         run: |
@@ -88,10 +80,9 @@ jobs:
           $payload = "dist\msi-input-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force $payload | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\spotifast.exe, README.md, LICENSE, packaging\windows\spotifast-installer.txt $payload
-          $packages = "$env:RUNNER_TEMP\windows-packages"
-          native-packages build --version $version --target windows-amd64 --defer-recipes --output $packages
+          $msi = "dist\spotifast-v$version-windows-amd64.msi"
+          python packaging/windows/build-msi.py $payload $msi $version amd64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "$packages\packages\windows-amd64\msi\*.msi" dist\
 
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
@@ -103,14 +94,11 @@ jobs:
           retention-days: 30
 
       - name: Publish to GitHub Release (latest)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem dist\*.msi, dist\*.zip | ForEach-Object { $_.FullName }
-          $exists = gh release view latest 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload latest @files --clobber
-          } else {
-            gh release create latest @files --title "Spotifast Fork (Latest)" --notes "Automated Windows x64 build with Lyrics Notch."
-          }
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Spotifast Fork (Latest)"
+          body: "Automated Windows x64 build with Lyrics Notch."
+          files: |
+            dist/*.msi
+            dist/*.zip
