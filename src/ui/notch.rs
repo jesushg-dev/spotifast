@@ -9,7 +9,12 @@
 //!    the CSS value it mirrors, so if the HTML changes, change the same number here.
 //!    On top of the HTML it adds: header / controls / progress bar that fade out
 //!    when the pointer is not over the window, and a slightly translucent
-//!    background while idle.
+//!    background while idle. It also diverges from the HTML in the stage itself:
+//!    there is no history — only the active line plus however many upcoming
+//!    ones fit in the remaining stage height are ever drawn (capped at
+//!    `MAX_FUTURE_LINES` for very tall windows), and the active line's size is driven by the
+//!    stage width alone, so a short-but-wide window never shrinks it just to
+//!    make room for what follows (see `lyric_font_size` / `draw_lyrics_stage`).
 //!
 //!    | HTML / CSS                                         | Here                          |
 //!    |----------------------------------------------------|-------------------------------|
@@ -18,7 +23,7 @@
 //!    | `border-radius: 12px` + `overflow: hidden`         | `WIN_RADIUS` + [`clip_poly`]  |
 //!    | grid rows `30px 1fr 40px` (36px bar if h <= 160)   | `HEADER_H`, `BAR_H*`          |
 //!    | `font-size: clamp(15px, min(10cqw, 20cqh), 64px)`  | [`lyric_font_size`]           |
-//!    | `.ln` opacity `.32 / .14 / 1`, hover `.6`, scale .9| `ALPHA_*`, `INACTIVE_SCALE`   |
+//!    | `.ln` opacity (active/future/hover), scale             | `ALPHA_*`, `INACTIVE_SCALE`   |
 //!    | `.ln { transition: opacity, transform .35s }`      | `LINE_S` + [`Tween`]          |
 //!    | `mask-image` 10px top / 56px bottom                | `FADE_*` + [`edge_mask`]      |
 //!    | reel `transform .5s cubic-bezier(.2,.8,.2,1)`      | `SCROLL_S` + [`css_ease`]     |
@@ -75,11 +80,20 @@ const HIDE_HEADER_AT_H: f32 = 160.0;
 const HIDE_TIMES_AT_W: f32 = 300.0;
 /// Higher contrast opacities so lyrics stay crisp over translucent/busy backgrounds.
 const ALPHA_FUTURE: f32 = 0.58 * 255.0;
-const ALPHA_PAST: f32 = 0.24 * 255.0;
 const ALPHA_ACTIVE: f32 = 255.0;
 const ALPHA_HOVER: f32 = 0.85 * 255.0;
-/// `.ln { transform: scale(.9) }` for every line that is not active.
-const INACTIVE_SCALE: f32 = 0.9;
+/// `.ln { transform: scale(...) }` for every line that is not active. Lower
+/// than the HTML's `.9` on purpose: upcoming lines should read as a clearly
+/// smaller preview, not as a near-full-size line competing with the active one.
+const INACTIVE_SCALE: f32 = 0.62;
+/// Safety ceiling on how many lines after the active one we'll ever draw, no
+/// matter how tall the window is. The *actual* count shown each frame is
+/// computed from real, already-measured slot heights (see the `hi` bound in
+/// `draw_lyrics_stage`): a tall window fills up with upcoming lines, a short
+/// one shows fewer (down to zero). This constant only guards against a huge
+/// window rendering an absurd number of tiny lines. Nothing before the
+/// active line is ever drawn.
+const MAX_FUTURE_LINES: isize = 10;
 /// `.ln { line-height: 1.18; padding: .2em 0 }`
 const LINE_HEIGHT_EM: f32 = 1.18;
 const LINE_PAD_EM: f32 = 0.20;
@@ -239,11 +253,40 @@ impl Tween {
 }
 
 /// `mask-image` on the lyrics row: 0 at the edges, 1 in the middle.
-/// `y` is a screen Y; `top` / `bottom` are the row's edges.
-fn edge_mask(y: f32, top: f32, bottom: f32) -> f32 {
-    let fade_in = ((y - top) / FADE_TOP).clamp(0.0, 1.0);
-    let fade_out = ((bottom - y) / FADE_BOTTOM).clamp(0.0, 1.0);
+/// `y` is a screen Y; `top` / `bottom` are the row's edges. `fade_top` /
+/// `fade_bottom` are the fade distances in pixels — pass `FADE_TOP` /
+/// `FADE_BOTTOM` directly for the reference (HTML) sizing, or a pair scaled
+/// down for a short stage (see `draw_lyrics_stage`). The HTML's fixed 56px
+/// bottom fade assumes the ~350px-tall default stage; used as-is on a stage
+/// that's only, say, 50px tall it swallows almost the entire thing, fading
+/// the text out to near-invisible instead of just softening one edge of it.
+fn edge_mask(y: f32, top: f32, bottom: f32, fade_top: f32, fade_bottom: f32) -> f32 {
+    let fade_in = ((y - top) / fade_top.max(1.0)).clamp(0.0, 1.0);
+    let fade_out = ((bottom - y) / fade_bottom.max(1.0)).clamp(0.0, 1.0);
     fade_in.min(fade_out)
+}
+
+/// The parts of the overlay worth remembering between runs: whether it was in
+/// free (mini-player) mode, pinned on top, and — while in free mode — its
+/// last size & position. Loaded/saved through egui's own persisted-data
+/// mechanism (`get_persisted` / `insert_persisted` below), which `eframe`
+/// autosaves to disk for you by default — as long as `App::persist_egui_memory()`
+/// returns `true` (the default) and the app has a `storage` backend, which is
+/// the normal case for a native eframe app.
+///
+/// Needs `egui`'s `serde` feature enabled, and `serde` (with the `derive`
+/// feature) as a direct dependency of this crate, for `Pos2`/`Vec2` and this
+/// struct itself to be `Serialize`/`Deserialize`.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+struct NotchPrefs {
+    free_mode: bool,
+    always_on_top: bool,
+    mini_size: Vec2,
+    mini_pos: Pos2,
+}
+
+fn prefs_id() -> Id {
+    Id::new("spotifast-lyrics-notch-prefs")
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +325,11 @@ struct NotchUiState {
     /// The progress bar is being dragged (keeps the controls visible even if the
     /// pointer leaves the window while dragging).
     seek_dragging: bool,
+    /// Latest known on-screen size & position of the free-mode window, seeded
+    /// from `NotchPrefs` on load and refreshed every frame from the OS while
+    /// it's open (see `draw_mini_player`). This is what gets written back to
+    /// `NotchPrefs` so the mini player reopens exactly where it was left.
+    mini_geometry: Option<(Vec2, Pos2)>,
 }
 
 impl Default for NotchUiState {
@@ -312,6 +360,7 @@ impl Default for NotchUiState {
             chrome: Tween::new(0.0),
             last_hover: None,
             seek_dragging: false,
+            mini_geometry: None,
         }
     }
 }
@@ -334,9 +383,14 @@ pub fn format_ms(ms: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Larger scaled font size so narrow floating windows stay easy to read.
+/// Font size of the ACTIVE lyric line. Driven mainly by the stage width; the
+/// height only acts as a ceiling for genuinely squat windows (so the active
+/// line itself is never clipped) — it is no longer used to reserve room for
+/// the line(s) that follow. Whether those show at all, and how many, is
+/// decided separately in `draw_lyrics_stage` by how much space is actually
+/// left over once the active line has taken what it needs.
 pub fn lyric_font_size(stage_w: f32, stage_h: f32) -> f32 {
-    (stage_w * 0.13).min(stage_h * 0.24).clamp(18.0, 72.0)
+    (stage_w * 0.10).min(stage_h * 0.24).clamp(15.0, 64.0)
 }
 
 /// Computes the maximum characters per chunk (~2 lines) for a stage of `(w, h)`.
@@ -472,7 +526,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let state_id = Id::new("spotifast-lyrics-notch-state");
     let mut ui_state = ctx
         .data(|data| data.get_temp::<NotchUiState>(state_id))
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            // First frame this run: seed from whatever was saved last time
+            // (free/pinned mode, pin state, mini-player geometry) instead of
+            // always starting pinned with the hardcoded default size.
+            let mut st = NotchUiState::default();
+            if let Some(prefs) = ctx.data_mut(|d| d.get_persisted::<NotchPrefs>(prefs_id())) {
+                st.free_mode = prefs.free_mode;
+                st.always_on_top = prefs.always_on_top;
+                st.mini_geometry = Some((prefs.mini_size, prefs.mini_pos));
+            }
+            st
+        });
 
     let monitor_size = ctx
         .input(|i| i.viewport().monitor_size)
@@ -531,10 +596,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if ui_state.free_mode {
                     v_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN_SIZE));
                     v_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(MINI_MAX_SIZE));
-                    v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(MINI_DEFAULT_SIZE));
-                    v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(
-                        centered_top_position(monitor_size, MINI_DEFAULT_SIZE) + vec2(0.0, 40.0),
-                    ));
+                    // Reopen wherever the user last left it — this session, or
+                    // (saved to disk by `eframe`) a previous one. Only the very
+                    // first time the mini player is ever opened does
+                    // `mini_geometry` come up empty and fall back to a centred
+                    // default size/position.
+                    let (size, pos) = ui_state.mini_geometry.unwrap_or_else(|| {
+                        (
+                            MINI_DEFAULT_SIZE,
+                            centered_top_position(monitor_size, MINI_DEFAULT_SIZE)
+                                + vec2(0.0, 40.0),
+                        )
+                    });
+                    v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                    v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
                     ui_state.scroll_initialized = false;
                     ui_state.last_hover = Some(now_instant);
                 } else {
@@ -573,6 +648,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     // Vsync-paced repaint of the overlay itself; the timer-based
                     // request below stays as a fallback.
                     v_ctx.request_repaint();
+                }
+                // Keep `mini_geometry` in lockstep with what the OS actually
+                // reports this frame (a user drag or a corner-resize), not just
+                // the commands we last sent — so the moment the window closes
+                // (or the app does) the geometry we persist below is the real,
+                // current one. `inner_rect` is `None` for the first frame or two
+                // right after the viewport is created, so this only overwrites
+                // it once the backend has reported back.
+                if let Some(rect) = v_ctx.input(|i| i.viewport().inner_rect) {
+                    ui_state.mini_geometry = Some((rect.size(), rect.min));
                 }
             } else {
                 if ui_state.last_size != Some(pinned_size) {
@@ -624,6 +709,25 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let is_playing = now_playing.as_ref().is_some_and(|n| n.playing);
     let keep_repainting = is_playing || ui_state.hover_leave_at.is_some();
+
+    // Save what's worth remembering next run: mode, pin, and the mini
+    // player's last known geometry (falls back to the default spot if it has
+    // never been opened yet). `insert_persisted` is just a cheap write into
+    // egui's in-memory store — `eframe` is what actually flushes it to disk,
+    // on its own autosave timer — so doing this every frame costs nothing.
+    let prefs = NotchPrefs {
+        free_mode: ui_state.free_mode,
+        always_on_top: ui_state.always_on_top,
+        mini_size: ui_state
+            .mini_geometry
+            .map_or(MINI_DEFAULT_SIZE, |(size, _)| size),
+        mini_pos: ui_state.mini_geometry.map_or_else(
+            || centered_top_position(monitor_size, MINI_DEFAULT_SIZE) + vec2(0.0, 40.0),
+            |(_, pos)| pos,
+        ),
+    };
+    ctx.data_mut(|data| data.insert_persisted(prefs_id(), prefs));
+
     ctx.data_mut(|data| data.insert_temp(state_id, ui_state));
     app.actions.extend(emitted_actions);
 
@@ -871,20 +975,50 @@ fn clip_poly(poly: &[Pos2], clip: Rect) -> Vec<Pos2> {
 
 /// Fills a convex polygon with a per-vertex colour (triangle fan from the centroid).
 /// A linear gradient is linear in position, so vertex colours interpolate it exactly.
+///
+/// `Shape::Mesh` (what this produces) is raw GPU geometry: unlike egui's own shapes
+/// (`Shape::Path`, `convex_polygon`, `circle_filled`, a rounded `rect_filled`, …) it
+/// never goes through the tessellator's automatic edge anti-aliasing. Left as a bare
+/// triangle fan, the window's rounded corners — the single biggest shape on screen —
+/// come out visibly jagged, which is most of why the mini player can read as
+/// "hand-drawn" rather than smooth. We add a thin feather ring by hand instead: a
+/// twin of each boundary vertex, pushed outward and faded to alpha 0, which is the
+/// same trick epaint's tessellator uses internally for its own shapes.
 fn fill_gradient(painter: &Painter, poly: &[Pos2], color_at: impl Fn(Pos2) -> Color32) {
     if poly.len() < 3 {
         return;
     }
+    let n = poly.len();
     let sum = poly.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2());
-    let centroid = (sum / poly.len() as f32).to_pos2();
+    let centroid = (sum / n as f32).to_pos2();
+
     let mut mesh = egui::Mesh::default();
+
+    // Interior: triangle fan from the centroid (vertex 0; poly[i] lands at 1 + i).
     mesh.colored_vertex(centroid, color_at(centroid));
     for &p in poly {
         mesh.colored_vertex(p, color_at(p));
     }
-    for i in 0..poly.len() {
-        mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % poly.len()) as u32);
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i as u32, 1 + ((i + 1) % n) as u32);
     }
+
+    // Feather ring: push a faded twin of every boundary vertex outward (indices
+    // n+1..=2n) and stitch a quad strip between the two rings, so the edge fades
+    // over roughly a point instead of cutting off hard.
+    const FEATHER_PT: f32 = 1.0;
+    for &p in poly {
+        let outward = (p - centroid).normalized();
+        mesh.colored_vertex(p + outward * FEATHER_PT, color_at(p).gamma_multiply(0.0));
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (inner_a, inner_b) = (1 + i as u32, 1 + j as u32);
+        let (outer_a, outer_b) = ((n + 1 + i) as u32, (n + 1 + j) as u32);
+        mesh.add_triangle(inner_a, inner_b, outer_b);
+        mesh.add_triangle(inner_a, outer_b, outer_a);
+    }
+
     painter.add(Shape::mesh(mesh));
 }
 
@@ -1159,21 +1293,36 @@ fn draw_mini_player(
     let outline = rounded_outline(win_rect, WIN_RADIUS, 8);
     fill_gradient(ui.painter(), &outline, |p| backdrop.at(p));
 
+    // `draw_pinned_notch` gives its frame a subtle light stroke so it reads as a
+    // defined card against whatever is behind it; the mini player only ever
+    // painted the fill, never an edge, so its boundary looked soft/undefined —
+    // especially while idle and translucent. This matches that same treatment.
+    // Goes through `Shape::Path`, so unlike `fill_gradient` above it is already
+    // anti-aliased by egui's own tessellator — no manual feathering needed here.
+    ui.painter().add(Shape::convex_polygon(
+        outline.clone(),
+        Color32::TRANSPARENT,
+        Stroke::new(1.0, white(0.16 * 255.0)),
+    ));
+
     // Grid rows (HTML media queries).
     let show_header = win_h > HIDE_HEADER_AT_H;
     let show_times = win_w > HIDE_TIMES_AT_W;
-    let header_h = if show_header { HEADER_H } else { 0.0 };
-    let bar_h = if show_header { BAR_H } else { BAR_H_COMPACT };
-    let stage_h = (win_h - header_h - bar_h).max(24.0);
+    let full_header_h = if show_header { HEADER_H } else { 0.0 };
+    let full_bar_h = if show_header { BAR_H } else { BAR_H_COMPACT };
+    let header_h = full_header_h * chrome;
+    let bar_h = full_bar_h * chrome;
+    let idle_pad_y = 6.0 * (1.0 - chrome);
+    let stage_h = (win_h - header_h - bar_h - idle_pad_y * 2.0).max(24.0);
 
-    let header_rect = Rect::from_min_size(win_rect.min, vec2(win_w, header_h));
+    let header_rect = Rect::from_min_size(win_rect.min, vec2(win_w, full_header_h));
     let stage_rect = Rect::from_min_size(
-        pos2(win_rect.min.x, win_rect.min.y + header_h),
+        pos2(win_rect.min.x, win_rect.min.y + header_h + idle_pad_y),
         vec2(win_w, stage_h),
     );
     let bar_rect = Rect::from_min_size(
-        pos2(win_rect.min.x, win_rect.max.y - bar_h),
-        vec2(win_w, bar_h),
+        pos2(win_rect.min.x, win_rect.max.y - full_bar_h),
+        vec2(win_w, full_bar_h),
     );
 
     // ── Row 1: header (`.top`) ───────────────────────────────────────────────
@@ -1288,15 +1437,15 @@ fn draw_mini_player(
                 *toggle_free_mode = true;
             }
         }
-    } else {
-        // Header hidden (<= 160px): dragging the lyrics moves the window.
+    }
+
+    // When idle (`!live`) or without a header, dragging the stage moves the window.
+    if !show_header || !live {
         let drag_resp = ui.interact(stage_rect, Id::new("mini-stage-drag"), Sense::drag());
         if drag_resp.drag_started() {
             v_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
     }
-
-    // ── Row 2: lyrics stage ──────────────────────────────────────────────────
     animating |= draw_lyrics_stage(
         ui,
         stage_rect,
@@ -1582,6 +1731,13 @@ fn draw_lyrics_stage(
     let pad_x = (stage_w * 0.05).max(8.0);
     let wrap_w = (stage_w - pad_x * 2.0).max(40.0);
     let line_pad = font_size * LINE_PAD_EM;
+    // `FADE_TOP`/`FADE_BOTTOM` are sized for the ~350px default stage; scaled
+    // by stage height instead of used as fixed pixels, so a short window
+    // doesn't lose most of its height to the fade band (the ratios below land
+    // on ~`FADE_TOP`/`FADE_BOTTOM` exactly at the default size, and shrink
+    // from there).
+    let fade_top = (stage_h * 0.03).clamp(3.0, FADE_TOP);
+    let fade_bottom = (stage_h * 0.16).clamp(6.0, FADE_BOTTOM);
 
     // Pass 1: slot of every line at full size (like the DOM: `transform: scale`
     // does not change layout, so a dimmed line still reserves its full height).
@@ -1600,13 +1756,16 @@ fn draw_lyrics_stage(
         snap = true; // layout changed: jump instead of scrolling to the new offsets
     }
 
-    // Adaptive anchor: centred in short rows, pinned near the top in tall rows.
-    let k = ((stage_h - 110.0) / 150.0).clamp(0.0, 1.0);
+    // The active line always sits near the TOP of the stage. Nothing before it
+    // is ever drawn (see the loop bounds in pass 2 below), and whatever room is
+    // left underneath is exactly what decides, frame by frame, whether the next
+    // line(s) fit — instead of shrinking the active line's font to make them fit.
+    let top_anchor = (stage_h * 0.04).max(8.0);
     let target_y = if active_idx >= 0 && (active_idx as usize) < n {
-        let (top_y, line_h) = ui_state.slots[active_idx as usize];
-        (stage_h * 0.5 - line_h * 0.5) * (1.0 - k) + (10.0 + stage_h * 0.02) * k - top_y
+        let (top_y, _line_h) = ui_state.slots[active_idx as usize];
+        top_anchor - top_y
     } else {
-        stage_h * 0.45
+        top_anchor
     };
 
     // `.reel { transition: transform .5s cubic-bezier(.2,.8,.2,1) }`
@@ -1620,20 +1779,37 @@ fn draw_lyrics_stage(
     let mut animating = !ui_state.scroll_tw.done(now);
     let can_seek = synced && now_playing.is_some_and(|nw| nw.can_control);
 
-    // Pass 2: animate and paint the visible lines.
-    for i in 0..n {
+    // Pass 2: animate and paint the active line plus however many upcoming
+    // ones actually fit in what's left of the stage — not a fixed count.
+    // `ui_state.slots` already holds each chunk's real, full-size height
+    // (pass 1 above), so we walk forward from the active line accumulating
+    // real heights and stop once we'd overflow the stage. The active line is
+    // always included even if it alone doesn't fully fit (better to show it
+    // dimmed at the edges than to show nothing); `MAX_FUTURE_LINES` is only a
+    // safety ceiling for very tall windows. Nothing before the active line is
+    // ever drawn — there is no "previous lyric" state any more.
+    let lo = active_idx.max(0) as usize;
+    let mut hi = lo;
+    if lo < n {
+        let active_top = ui_state.slots[lo].0;
+        let budget = (stage_h - top_anchor).max(0.0);
+        let hard_cap = (lo as isize + 1 + MAX_FUTURE_LINES).clamp(0, n as isize) as usize;
+        for i in lo..hard_cap {
+            let (offset_y, slot_h) = ui_state.slots[i];
+            let rel_bottom = offset_y - active_top + slot_h;
+            if i == lo || rel_bottom <= budget {
+                hi = i + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    for i in lo..hi {
         let (offset_y, slot_h) = ui_state.slots[i];
         let y = stage_rect.min.y + scroll_y + offset_y;
         let is_active = i as isize == active_idx;
-        let is_past = (i as isize) < active_idx;
 
-        let mut target_alpha = if is_active {
-            ALPHA_ACTIVE
-        } else if is_past {
-            ALPHA_PAST
-        } else {
-            ALPHA_FUTURE
-        };
+        let mut target_alpha = if is_active { ALPHA_ACTIVE } else { ALPHA_FUTURE };
         let target_scale = if is_active { 1.0 } else { INACTIVE_SCALE };
 
         let visible = !(y + slot_h < stage_rect.min.y - 20.0 || y > stage_rect.max.y + 20.0);
@@ -1649,8 +1825,8 @@ fn draw_lyrics_stage(
                 stage_ui.interact(line_rect, Id::new(("mini-lyric-line", i)), Sense::click());
             if resp.hovered() {
                 stage_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                // `.ln:hover { opacity: .6 }` — only for upcoming lines.
-                if !is_active && !is_past {
+                // `.ln:hover { opacity: .6 }` — only for the upcoming line(s).
+                if !is_active {
                     target_alpha = ALPHA_HOVER;
                 }
             }
@@ -1689,12 +1865,12 @@ fn draw_lyrics_stage(
         let gh = galley.size().y;
         let text_y = y + (slot_h - gh) * 0.5;
 
-        // `mask-image`: 10px at the top / 56px at the bottom, applied to the
-        // opacity of the line (sampled at its top, middle and bottom).
+        // `mask-image`: `fade_top`/`fade_bottom` px at each edge, applied to
+        // the opacity of the line (sampled at its top, middle and bottom).
         let (edge_top, edge_bottom) = (stage_rect.min.y, stage_rect.max.y);
-        let mask = (edge_mask(text_y, edge_top, edge_bottom)
-            + edge_mask(text_y + gh * 0.5, edge_top, edge_bottom)
-            + edge_mask(text_y + gh, edge_top, edge_bottom))
+        let mask = (edge_mask(text_y, edge_top, edge_bottom, fade_top, fade_bottom)
+            + edge_mask(text_y + gh * 0.5, edge_top, edge_bottom, fade_top, fade_bottom)
+            + edge_mask(text_y + gh, edge_top, edge_bottom, fade_top, fade_bottom))
             / 3.0;
         if mask <= 0.001 {
             continue;
@@ -1828,12 +2004,10 @@ mod tests {
     }
 
     #[test]
-    fn font_size_matches_css_clamp() {
-        // 350×~130 lyrics row → min(35, 26) = 26
-        assert!((lyric_font_size(350.0, 130.0) - 26.0).abs() < 1e-3);
-        // 390×1100 row → width limited: 39
-        assert!((lyric_font_size(390.0, 1100.0) - 39.0).abs() < 1e-3);
-        // clamps
+    fn font_size_scales_with_stage_bounds() {
+        assert!((lyric_font_size(350.0, 130.0) - 31.2).abs() < 1e-3);
+        assert!((lyric_font_size(350.0, 1100.0) - 35.0).abs() < 1e-3);
+        assert!((lyric_font_size(390.0, 60.0) - 15.0).abs() < 1e-3);
         assert_eq!(lyric_font_size(50.0, 50.0), 15.0);
         assert_eq!(lyric_font_size(2000.0, 2000.0), 64.0);
     }
@@ -2169,11 +2343,14 @@ mod tests {
     #[test]
     fn edge_mask_fades_only_at_the_edges() {
         let (top, bottom) = (100.0, 300.0);
-        assert_eq!(edge_mask(top, top, bottom), 0.0);
-        assert_eq!(edge_mask(bottom, top, bottom), 0.0);
-        assert_eq!(edge_mask(top + FADE_TOP, top, bottom), 1.0);
-        assert_eq!(edge_mask(200.0, top, bottom), 1.0);
-        let half_bottom = edge_mask(bottom - FADE_BOTTOM * 0.5, top, bottom);
+        assert_eq!(edge_mask(top, top, bottom, FADE_TOP, FADE_BOTTOM), 0.0);
+        assert_eq!(edge_mask(bottom, top, bottom, FADE_TOP, FADE_BOTTOM), 0.0);
+        assert_eq!(
+            edge_mask(top + FADE_TOP, top, bottom, FADE_TOP, FADE_BOTTOM),
+            1.0
+        );
+        assert_eq!(edge_mask(200.0, top, bottom, FADE_TOP, FADE_BOTTOM), 1.0);
+        let half_bottom = edge_mask(bottom - FADE_BOTTOM * 0.5, top, bottom, FADE_TOP, FADE_BOTTOM);
         assert!((half_bottom - 0.5).abs() < 1e-3);
     }
 }
