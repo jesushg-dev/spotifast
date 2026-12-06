@@ -277,12 +277,22 @@ fn edge_mask(y: f32, top: f32, bottom: f32, fade_top: f32, fade_bottom: f32) -> 
 /// Needs `egui`'s `serde` feature enabled, and `serde` (with the `derive`
 /// feature) as a direct dependency of this crate, for `Pos2`/`Vec2` and this
 /// struct itself to be `Serialize`/`Deserialize`.
+const FONT_SCALE_MIN: f32 = 0.55;
+const FONT_SCALE_MAX: f32 = 2.20;
+const FONT_SCALE_STEP: f32 = 0.10;
+
+fn default_font_scale() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct NotchPrefs {
     free_mode: bool,
     always_on_top: bool,
     mini_size: Vec2,
     mini_pos: Pos2,
+    #[serde(default = "default_font_scale")]
+    font_scale: f32,
 }
 
 fn prefs_id() -> Id {
@@ -293,6 +303,7 @@ fn prefs_id() -> Id {
 struct NotchUiState {
     free_mode: bool,
     always_on_top: bool,
+    font_scale: f32,
     expanded: bool,
     hover_leave_at: Option<Instant>,
     last_size: Option<Vec2>,
@@ -337,6 +348,7 @@ impl Default for NotchUiState {
         Self {
             free_mode: false,
             always_on_top: true,
+            font_scale: 1.0,
             expanded: false,
             hover_leave_at: None,
             last_size: None,
@@ -389,14 +401,15 @@ pub fn format_ms(ms: u32) -> String {
 /// the line(s) that follow. Whether those show at all, and how many, is
 /// decided separately in `draw_lyrics_stage` by how much space is actually
 /// left over once the active line has taken what it needs.
-pub fn lyric_font_size(stage_w: f32, stage_h: f32) -> f32 {
-    (stage_w * 0.10).min(stage_h * 0.24).clamp(15.0, 64.0)
+pub fn lyric_font_size(stage_w: f32, stage_h: f32, font_scale: f32) -> f32 {
+    let base = (stage_w * 0.10).min(stage_h * 0.24).clamp(15.0, 64.0);
+    (base * font_scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX)).clamp(12.0, 72.0)
 }
 
 /// Computes the maximum characters per chunk (~2 lines) for a stage of `(w, h)`.
 /// Must use the same font-size formula as [`lyric_font_size`].
-pub fn max_chars(stage_w: f32, stage_h: f32) -> usize {
-    let fs = lyric_font_size(stage_w, stage_h);
+pub fn max_chars(stage_w: f32, stage_h: f32, font_scale: f32) -> usize {
+    let fs = lyric_font_size(stage_w, stage_h, font_scale);
     let chars = ((stage_w * 0.88) / (fs * 0.56)).floor() as usize * 2;
     chars.max(14)
 }
@@ -534,6 +547,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if let Some(prefs) = ctx.data_mut(|d| d.get_persisted::<NotchPrefs>(prefs_id())) {
                 st.free_mode = prefs.free_mode;
                 st.always_on_top = prefs.always_on_top;
+                st.font_scale = prefs.font_scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
                 st.mini_geometry = Some((prefs.mini_size, prefs.mini_pos));
             }
             st
@@ -718,6 +732,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let prefs = NotchPrefs {
         free_mode: ui_state.free_mode,
         always_on_top: ui_state.always_on_top,
+        font_scale: ui_state.font_scale,
         mini_size: ui_state
             .mini_geometry
             .map_or(MINI_DEFAULT_SIZE, |(size, _)| size),
@@ -1305,11 +1320,13 @@ fn draw_mini_player(
         Stroke::new(1.0, white(0.16 * 255.0)),
     ));
 
-    // Grid rows (HTML media queries).
-    let show_header = win_h > HIDE_HEADER_AT_H;
+    // Grid rows: short windows hide chrome at rest, and cover lyrics with
+    // title + controls when hovered.
+    let tall_window = win_h > HIDE_HEADER_AT_H;
+    let show_header = tall_window || show_chrome;
     let show_times = win_w > HIDE_TIMES_AT_W;
     let full_header_h = if show_header { HEADER_H } else { 0.0 };
-    let full_bar_h = if show_header { BAR_H } else { BAR_H_COMPACT };
+    let full_bar_h = if tall_window { BAR_H } else { BAR_H_COMPACT };
     let header_h = full_header_h * chrome;
     let bar_h = full_bar_h * chrome;
     let idle_pad_y = 6.0 * (1.0 - chrome);
@@ -1337,12 +1354,14 @@ fn draw_mini_player(
                 vec2(ICON_BTN, ICON_BTN),
             )
         };
+        let dec_rect = btn(3.0);
+        let inc_rect = btn(2.0);
         let pin_rect = btn(1.0);
         let collapse_rect = btn(0.0);
 
         // While the buttons are hidden the whole header is a drag handle.
         let drag_right = if live {
-            pin_rect.min.x
+            dec_rect.min.x
         } else {
             header_rect.max.x
         };
@@ -1387,7 +1406,7 @@ fn draw_mini_player(
                 );
             }
             job.wrap = TextWrapping::truncate_at_width(
-                (pin_rect.min.x - header_rect.min.x - 18.0).max(20.0),
+                (dec_rect.min.x - header_rect.min.x - 18.0).max(20.0),
             );
             let galley = ui.painter().layout_job(job);
             let text_pos = pos2(
@@ -1395,6 +1414,21 @@ fn draw_mini_player(
                 header_rect.center().y - galley.size().y * 0.5,
             );
             ui.painter().galley(text_pos, galley, meta_color);
+
+            if header_text_button(ui, dec_rect, Id::new("mini-font-dec"), "−", chrome)
+                .on_hover_text("Reducir tamaño de letra")
+                .clicked()
+            {
+                ui_state.font_scale =
+                    (ui_state.font_scale - FONT_SCALE_STEP).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+            }
+            if header_text_button(ui, inc_rect, Id::new("mini-font-inc"), "+", chrome)
+                .on_hover_text("Aumentar tamaño de letra")
+                .clicked()
+            {
+                ui_state.font_scale =
+                    (ui_state.font_scale + FONT_SCALE_STEP).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+            }
 
             // `#pin`: tilted + dim when loose, upright + green when pinned.
             let pinned = ui_state.always_on_top;
@@ -1446,15 +1480,19 @@ fn draw_mini_player(
             v_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
     }
-    animating |= draw_lyrics_stage(
-        ui,
-        stage_rect,
-        now,
-        now_playing,
-        lyrics,
-        ui_state,
-        emitted_actions,
-    );
+    // On short windows while hovered, title + controls take over the window
+    // and cover the lyrics completely.
+    if tall_window || !show_chrome {
+        animating |= draw_lyrics_stage(
+            ui,
+            stage_rect,
+            now,
+            now_playing,
+            lyrics,
+            ui_state,
+            emitted_actions,
+        );
+    }
 
     // ── Row 3: controls bar (`.bar`: transparent, no backing) ────────────────
     let position_ms = now_playing.map(|n| n.position_ms).unwrap_or(0);
@@ -1653,7 +1691,7 @@ fn draw_lyrics_stage(
 ) -> bool {
     let stage_w = stage_rect.width();
     let stage_h = stage_rect.height();
-    let cur_max = max_chars(stage_w, stage_h);
+    let cur_max = max_chars(stage_w, stage_h, ui_state.font_scale);
     let cur_uri = now_playing.map(|n| n.uri.clone());
 
     let (synced, raw_lines): (bool, &[Line]) = match lyrics {
@@ -1727,7 +1765,7 @@ fn draw_lyrics_stage(
     }
 
     // `.ln` geometry. `.reel { padding: 0 5cqw }`
-    let font_size = lyric_font_size(stage_w, stage_h);
+    let font_size = lyric_font_size(stage_w, stage_h, ui_state.font_scale);
     let pad_x = (stage_w * 0.05).max(8.0);
     let wrap_w = (stage_w - pad_x * 2.0).max(40.0);
     let line_pad = font_size * LINE_PAD_EM;
@@ -1894,6 +1932,37 @@ fn draw_lyrics_stage(
     animating
 }
 
+fn header_text_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: Id,
+    glyph: &str,
+    chrome: f32,
+) -> egui::Response {
+    let sense = if chrome > CHROME_LIVE_AT {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(rect, id, sense);
+    if resp.hovered() && chrome > CHROME_LIVE_AT {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().circle_filled(
+            rect.center(),
+            rect.width() * 0.45,
+            white(0.16 * 255.0).gamma_multiply(chrome),
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(15.0, bold_family()),
+        white(220.0).gamma_multiply(chrome),
+    );
+    resp
+}
+
 fn notch_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add_sized(
         vec2(36.0, 26.0),
@@ -2006,11 +2075,12 @@ mod tests {
 
     #[test]
     fn font_size_scales_with_stage_bounds() {
-        assert!((lyric_font_size(350.0, 130.0) - 31.2).abs() < 1e-3);
-        assert!((lyric_font_size(350.0, 1100.0) - 35.0).abs() < 1e-3);
-        assert!((lyric_font_size(390.0, 60.0) - 15.0).abs() < 1e-3);
-        assert_eq!(lyric_font_size(50.0, 50.0), 15.0);
-        assert_eq!(lyric_font_size(2000.0, 2000.0), 64.0);
+        assert!((lyric_font_size(350.0, 130.0, 1.0) - 31.2).abs() < 1e-3);
+        assert!((lyric_font_size(350.0, 1100.0, 1.0) - 35.0).abs() < 1e-3);
+        assert!((lyric_font_size(390.0, 60.0, 1.0) - 15.0).abs() < 1e-3);
+        assert_eq!(lyric_font_size(50.0, 50.0, 1.0), 15.0);
+        assert_eq!(lyric_font_size(2000.0, 2000.0, 1.0), 64.0);
+        assert!((lyric_font_size(350.0, 1100.0, 1.5) - 52.5).abs() < 1e-3);
     }
 
     #[test]
