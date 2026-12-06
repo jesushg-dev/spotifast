@@ -36,6 +36,7 @@
 //! transparent colour (`eframe::App::clear_color` → `[0.0; 4]`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -280,12 +281,20 @@ fn edge_mask(y: f32, top: f32, bottom: f32, fade_top: f32, fade_bottom: f32) -> 
 const FONT_SCALE_MIN: f32 = 0.55;
 const FONT_SCALE_MAX: f32 = 2.20;
 const FONT_SCALE_STEP: f32 = 0.10;
+const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODELS_ENDPOINT: &str = "https://api.groq.com/openai/v1/models";
+const GROQ_MODELS: &[&str] = &["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+const TRANSLATE_LANGS: &[&str] = &["es", "en", "nl", "pt", "fr", "de", "it", "ja"];
 
 fn default_font_scale() -> f32 {
     1.0
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+fn default_translate_lang() -> String {
+    "es".to_string()
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct NotchPrefs {
     free_mode: bool,
     always_on_top: bool,
@@ -293,6 +302,10 @@ struct NotchPrefs {
     mini_pos: Pos2,
     #[serde(default = "default_font_scale")]
     font_scale: f32,
+    #[serde(default)]
+    translate_enabled: bool,
+    #[serde(default = "default_translate_lang")]
+    translate_lang: String,
 }
 
 fn prefs_id() -> Id {
@@ -341,6 +354,18 @@ struct NotchUiState {
     /// it's open (see `draw_mini_player`). This is what gets written back to
     /// `NotchPrefs` so the mini player reopens exactly where it was left.
     mini_geometry: Option<(Vec2, Pos2)>,
+    // Groq AI translation state
+    translate_enabled: bool,
+    translate_lang: String,
+    lyrics_cache_dir: std::path::PathBuf,
+    groq_key_file: std::path::PathBuf,
+    show_key_input: bool,
+    key_draft: String,
+    translated_uri: Option<String>,
+    translated_lines: Option<Vec<String>>,
+    translate_in_flight: Option<String>,
+    translate_error: Option<String>,
+    translate_rx: Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>,
 }
 
 impl Default for NotchUiState {
@@ -373,6 +398,17 @@ impl Default for NotchUiState {
             last_hover: None,
             seek_dragging: false,
             mini_geometry: None,
+            translate_enabled: false,
+            translate_lang: default_translate_lang(),
+            lyrics_cache_dir: std::env::temp_dir().join("spotifast-lyrics"),
+            groq_key_file: std::env::temp_dir().join("spotifast-groq-key"),
+            show_key_input: false,
+            key_draft: String::new(),
+            translated_uri: None,
+            translated_lines: None,
+            translate_in_flight: None,
+            translate_error: None,
+            translate_rx: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -548,10 +584,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 st.free_mode = prefs.free_mode;
                 st.always_on_top = prefs.always_on_top;
                 st.font_scale = prefs.font_scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+                st.translate_enabled = prefs.translate_enabled;
+                if TRANSLATE_LANGS.contains(&prefs.translate_lang.as_str()) {
+                    st.translate_lang = prefs.translate_lang;
+                }
                 st.mini_geometry = Some((prefs.mini_size, prefs.mini_pos));
             }
             st
         });
+    ui_state.lyrics_cache_dir = app.dirs.lyrics_cache_dir();
+    ui_state.groq_key_file = app.dirs.state.join("groq_api_key");
 
     let monitor_size = ctx
         .input(|i| i.viewport().monitor_size)
@@ -733,6 +775,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         free_mode: ui_state.free_mode,
         always_on_top: ui_state.always_on_top,
         font_scale: ui_state.font_scale,
+        translate_enabled: ui_state.translate_enabled,
+        translate_lang: ui_state.translate_lang.clone(),
         mini_size: ui_state
             .mini_geometry
             .map_or(MINI_DEFAULT_SIZE, |(size, _)| size),
@@ -1176,6 +1220,14 @@ fn icon_button(
     paint_icon(
         ui.painter(),
         icon,
+        rect.center() + vec2(0.0, 1.5),
+        glyph,
+        Color32::BLACK.gamma_multiply(0.80 * fade),
+        rotate,
+    );
+    paint_icon(
+        ui.painter(),
+        icon,
         rect.center(),
         glyph,
         color.gamma_multiply(fade),
@@ -1205,6 +1257,11 @@ fn play_button(ui: &Ui, rect: Rect, id: Id, playing: bool, enabled: bool, fade: 
         1.0
     };
     let base = if enabled { 1.0 } else { 0.43 };
+    ui.painter().circle_filled(
+        rect.center() + vec2(0.0, 2.0),
+        rect.width() * 0.53 * scale,
+        Color32::BLACK.gamma_multiply(0.45 * fade),
+    );
     ui.painter().circle_filled(
         rect.center(),
         rect.width() * 0.5 * scale,
@@ -1320,16 +1377,17 @@ fn draw_mini_player(
         Stroke::new(1.0, white(0.16 * 255.0)),
     ));
 
-    // Grid rows: short windows hide chrome at rest, and cover lyrics with
-    // title + controls when hovered.
+    // Grid rows: tall windows reserve header/bar space smoothly on hover;
+    // short windows keep the lyrics full-height and float header + controls as
+    // a dark-scrimmed overlay on top so lyrics remain visible behind them.
     let tall_window = win_h > HIDE_HEADER_AT_H;
     let show_header = tall_window || show_chrome;
     let show_times = win_w > HIDE_TIMES_AT_W;
     let full_header_h = if show_header { HEADER_H } else { 0.0 };
     let full_bar_h = if tall_window { BAR_H } else { BAR_H_COMPACT };
-    let header_h = full_header_h * chrome;
-    let bar_h = full_bar_h * chrome;
-    let idle_pad_y = 6.0 * (1.0 - chrome);
+    let header_h = if tall_window { full_header_h * chrome } else { 0.0 };
+    let bar_h = if tall_window { full_bar_h * chrome } else { 0.0 };
+    let idle_pad_y = if tall_window { 6.0 * (1.0 - chrome) } else { 6.0 };
     let stage_h = (win_h - header_h - bar_h - idle_pad_y * 2.0).max(24.0);
 
     let header_rect = Rect::from_min_size(win_rect.min, vec2(win_w, full_header_h));
@@ -1342,26 +1400,45 @@ fn draw_mini_player(
         vec2(win_w, full_bar_h),
     );
 
-    // ── Row 1: header (`.top`) ───────────────────────────────────────────────
+    // When idle (`!live`) or without a header, dragging the stage moves the window.
+    if !show_header || !live {
+        let drag_resp = ui.interact(stage_rect, Id::new("mini-stage-drag"), Sense::drag());
+        if drag_resp.drag_started() {
+            v_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+    // Always draw the lyrics stage so lyrics remain visible behind the overlay.
+    animating |= draw_lyrics_stage(
+        ui,
+        stage_rect,
+        now,
+        now_playing,
+        lyrics,
+        ui_state,
+        emitted_actions,
+    );
+
+    // ── Row 1: header overlay (drawn after scrim so title & buttons sit on top) ─
     if show_header {
+        let header_btn_step = 24.0;
         let btn = |i: f32| {
-            // Buttons are laid out from the right edge: padding 4px, 30px each.
             Rect::from_center_size(
                 pos2(
-                    header_rect.max.x - 4.0 - ICON_BTN * 0.5 - i * ICON_BTN,
+                    header_rect.max.x - 4.0 - header_btn_step * 0.5 - i * header_btn_step,
                     header_rect.center().y,
                 ),
-                vec2(ICON_BTN, ICON_BTN),
+                vec2(header_btn_step, ICON_BTN),
             )
         };
+        let lang_rect = btn(5.0);
+        let trans_rect = btn(4.0);
         let dec_rect = btn(3.0);
         let inc_rect = btn(2.0);
         let pin_rect = btn(1.0);
         let collapse_rect = btn(0.0);
 
-        // While the buttons are hidden the whole header is a drag handle.
         let drag_right = if live {
-            dec_rect.min.x
+            lang_rect.min.x
         } else {
             header_rect.max.x
         };
@@ -1372,7 +1449,6 @@ fn draw_mini_player(
         }
 
         if show_chrome {
-            // `.meta`: bold title + " · " + artist, 12px, 75 % opacity, ellipsis.
             let title = now_playing.map(|n| n.title.as_str()).unwrap_or("Spotifast");
             let artist = now_playing
                 .map(|n| {
@@ -1383,7 +1459,7 @@ fn draw_mini_player(
                         .join(", ")
                 })
                 .unwrap_or_default();
-            let meta_color = white(0.75 * 255.0).gamma_multiply(chrome);
+            let meta_color = white(0.88 * 255.0).gamma_multiply(chrome);
             let mut job = LayoutJob::default();
             job.append(
                 title,
@@ -1406,14 +1482,86 @@ fn draw_mini_player(
                 );
             }
             job.wrap = TextWrapping::truncate_at_width(
-                (dec_rect.min.x - header_rect.min.x - 18.0).max(20.0),
+                (lang_rect.min.x - header_rect.min.x - 18.0).max(20.0),
             );
             let galley = ui.painter().layout_job(job);
             let text_pos = pos2(
                 header_rect.min.x + 12.0,
                 header_rect.center().y - galley.size().y * 0.5,
             );
+            ui.painter().galley_with_override_text_color(
+                text_pos + vec2(0.0, 1.5),
+                galley.clone(),
+                Color32::BLACK.gamma_multiply(0.80 * chrome),
+            );
             ui.painter().galley(text_pos, galley, meta_color);
+
+            let lang_label = ui_state.translate_lang.to_ascii_uppercase();
+            if header_text_button_colored(
+                ui,
+                lang_rect,
+                Id::new("mini-translate-lang"),
+                &lang_label,
+                white(220.0),
+                chrome,
+            )
+            .on_hover_text("Cambiar idioma de traducción (ES / EN / NL / PT / FR / DE / IT / JA)")
+            .clicked()
+            {
+                let cur_idx = TRANSLATE_LANGS
+                    .iter()
+                    .position(|&l| l == ui_state.translate_lang)
+                    .unwrap_or(0);
+                ui_state.translate_lang =
+                    TRANSLATE_LANGS[(cur_idx + 1) % TRANSLATE_LANGS.len()].to_string();
+                ui_state.translated_uri = None;
+                ui_state.translated_lines = None;
+                ui_state.translate_in_flight = None;
+                ui_state.translate_error = None;
+                ui_state.cached_max_chars = 0;
+            }
+
+            let (trans_glyph, trans_color) = if ui_state.translate_error.is_some() {
+                ("T!", Color32::from_rgb(255, 110, 90))
+            } else if ui_state.translate_in_flight.is_some() {
+                ("…", Color32::from_rgb(255, 200, 80))
+            } else if ui_state.translate_enabled {
+                ("T", SPOTIFY_GREEN)
+            } else {
+                ("T", white(220.0))
+            };
+            let trans_tip = if let Some(err) = &ui_state.translate_error {
+                err.as_str()
+            } else if ui_state.translate_in_flight.is_some() {
+                "Traduciendo con Groq…"
+            } else if ui_state.translate_enabled {
+                "Traducción IA (Groq) activa — clic para ver original"
+            } else {
+                "Traducir letra con Groq (GROQ_API_KEY)"
+            };
+            let trans_resp = header_text_button_colored(
+                ui,
+                trans_rect,
+                Id::new("mini-translate"),
+                trans_glyph,
+                trans_color,
+                chrome,
+            )
+            .on_hover_text(trans_tip);
+            if trans_resp.secondary_clicked() {
+                ui_state.show_key_input = !ui_state.show_key_input;
+            }
+            if trans_resp.clicked() {
+                if resolve_groq_api_key(&ui_state.groq_key_file).is_none() {
+                    ui_state.show_key_input = true;
+                    ui_state.translate_enabled = true;
+                    ui_state.translate_error = None;
+                } else {
+                    ui_state.translate_enabled = !ui_state.translate_enabled;
+                    ui_state.translate_error = None;
+                    ui_state.cached_max_chars = 0;
+                }
+            }
 
             if header_text_button(ui, dec_rect, Id::new("mini-font-dec"), "−", chrome)
                 .on_hover_text("Reducir tamaño de letra")
@@ -1430,12 +1578,11 @@ fn draw_mini_player(
                     (ui_state.font_scale + FONT_SCALE_STEP).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
             }
 
-            // `#pin`: tilted + dim when loose, upright + green when pinned.
             let pinned = ui_state.always_on_top;
             let (pin_color, pin_rot) = if pinned {
                 (SPOTIFY_GREEN, 0.0)
             } else {
-                (white(0.6 * 255.0), 45.0_f32.to_radians())
+                (white(0.75 * 255.0), 45.0_f32.to_radians())
             };
             let pin_resp = icon_button(
                 ui,
@@ -1460,7 +1607,7 @@ fn draw_mini_player(
                 collapse_rect,
                 Id::new("mini-collapse"),
                 Icon::Collapse,
-                white(210.0),
+                white(230.0),
                 0.0,
                 true,
                 chrome,
@@ -1473,25 +1620,54 @@ fn draw_mini_player(
         }
     }
 
-    // When idle (`!live`) or without a header, dragging the stage moves the window.
-    if !show_header || !live {
-        let drag_resp = ui.interact(stage_rect, Id::new("mini-stage-drag"), Sense::drag());
-        if drag_resp.drag_started() {
-            v_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-    }
-    // On short windows while hovered, title + controls take over the window
-    // and cover the lyrics completely.
-    if tall_window || !show_chrome {
-        animating |= draw_lyrics_stage(
-            ui,
-            stage_rect,
-            now,
-            now_playing,
-            lyrics,
-            ui_state,
-            emitted_actions,
+    // Inline Groq API key prompt when requested (missing key or right-click on T)
+    if ui_state.show_key_input {
+        let prompt_rect = Rect::from_min_size(
+            pos2(win_rect.min.x + 10.0, header_rect.max.y + 4.0),
+            vec2((win_w - 20.0).max(120.0), 30.0),
         );
+        ui.painter().rect_filled(
+            prompt_rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(15, 16, 20, 235),
+        );
+        let mut p_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(prompt_rect.shrink2(vec2(6.0, 3.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let save_w = 54.0;
+        let close_w = 22.0;
+        let edit_w = (p_ui.available_width() - save_w - close_w - 12.0).max(50.0);
+        let edit_resp = p_ui.add_sized(
+            vec2(edit_w, 22.0),
+            egui::TextEdit::singleline(&mut ui_state.key_draft)
+                .password(true)
+                .hint_text("Pega GROQ_API_KEY (gsk_...)"),
+        );
+        let enter_pressed =
+            edit_resp.lost_focus() && p_ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (p_ui.button("OK").clicked() || enter_pressed)
+            && !ui_state.key_draft.trim().is_empty()
+        {
+            let key_to_save = ui_state.key_draft.trim().to_string();
+            let path = ui_state.groq_key_file.clone();
+            std::thread::spawn(move || {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, key_to_save);
+            });
+            ui_state.show_key_input = false;
+            ui_state.translate_enabled = true;
+            ui_state.translate_error = None;
+            ui_state.translated_uri = None;
+            ui_state.translate_in_flight = None;
+            ui_state.cached_max_chars = 0;
+        }
+        if p_ui.button("✕").clicked() {
+            ui_state.show_key_input = false;
+        }
     }
 
     // ── Row 3: controls bar (`.bar`: transparent, no backing) ────────────────
@@ -1514,18 +1690,35 @@ fn draw_mini_player(
         let cy = bar_inner.center().y;
         if show_times {
             // `.t { font-size: 11px; opacity: .7 }`
-            let time_color = white(0.7 * 255.0).gamma_multiply(chrome);
+            let time_color = white(0.78 * 255.0).gamma_multiply(chrome);
+            let shadow_color = Color32::BLACK.gamma_multiply(0.80 * chrome);
+            let cur_str = format_ms(position_ms);
+            let dur_str = format_ms(duration_ms);
+            ui.painter().text(
+                pos2(bar_inner.min.x, cy + 1.0),
+                egui::Align2::LEFT_CENTER,
+                &cur_str,
+                FontId::proportional(11.0),
+                shadow_color,
+            );
             ui.painter().text(
                 pos2(bar_inner.min.x, cy),
                 egui::Align2::LEFT_CENTER,
-                format_ms(position_ms),
+                cur_str,
                 FontId::proportional(11.0),
                 time_color,
             );
             ui.painter().text(
+                pos2(bar_inner.max.x, cy + 1.0),
+                egui::Align2::RIGHT_CENTER,
+                &dur_str,
+                FontId::proportional(11.0),
+                shadow_color,
+            );
+            ui.painter().text(
                 pos2(bar_inner.max.x, cy),
                 egui::Align2::RIGHT_CENTER,
-                format_ms(duration_ms),
+                dur_str,
                 FontId::proportional(11.0),
                 time_color,
             );
@@ -1701,17 +1894,102 @@ fn draw_lyrics_stage(
         _ => (false, &[]),
     };
 
-    let needs_rebuild = ui_state.cached_uri != cur_uri
+    // Poll background Groq translation result (if any).
+    let mut translation_arrived = false;
+    if let Ok(mut slot) = ui_state.translate_rx.try_lock()
+        && let Some((done_uri, res)) = slot.take()
+    {
+        if ui_state.translate_in_flight.as_deref() == Some(done_uri.as_str()) {
+            ui_state.translate_in_flight = None;
+        }
+        if cur_uri.as_deref() == Some(done_uri.as_str()) {
+            match res {
+                Ok(lines) => {
+                    ui_state.translated_uri = Some(done_uri);
+                    ui_state.translated_lines = Some(lines);
+                    ui_state.translate_error = None;
+                    translation_arrived = true;
+                }
+                Err(err) => {
+                    ui_state.translate_error = Some(err);
+                }
+            }
+        }
+    }
+
+    // Trigger background translation (disk cache first, then Groq) once per track+lang.
+    if ui_state.translate_enabled
+        && !raw_lines.is_empty()
+        && let Some(uri) = cur_uri.as_ref()
+        && ui_state.translated_uri.as_ref() != Some(uri)
+        && ui_state.translate_in_flight.as_ref() != Some(uri)
+        && ui_state.translate_error.is_none()
+    {
+        let target_lang = ui_state.translate_lang.clone();
+        let cache_path =
+            translation_cache_path(&ui_state.lyrics_cache_dir, uri, &target_lang);
+        let key_file = ui_state.groq_key_file.clone();
+        let draft_key = ui_state.key_draft.trim().to_string();
+        let source_lines: Vec<String> = raw_lines.iter().map(|l| l.text.clone()).collect();
+        let uri_clone = uri.clone();
+        let rx = Arc::clone(&ui_state.translate_rx);
+        let ctx_wake = ui.ctx().clone();
+        ui_state.translate_in_flight = Some(uri.clone());
+        std::thread::spawn(move || {
+            let api_key = resolve_groq_api_key(&key_file).or_else(|| {
+                (!draft_key.is_empty()).then_some(draft_key)
+            });
+            let res = if let Some(cached) = load_cached_translation(&cache_path, source_lines.len())
+            {
+                Ok(cached)
+            } else if let Some(key) = api_key {
+                let tr = translate_lines_groq(&key, &source_lines, &target_lang);
+                if let Ok(ref lines) = tr {
+                    save_cached_translation(&cache_path, lines);
+                }
+                tr
+            } else {
+                Err("Falta GROQ_API_KEY (clic en T para pegarla)".to_string())
+            };
+            if let Ok(mut slot) = rx.lock() {
+                *slot = Some((uri_clone, res));
+            }
+            ctx_wake.request_repaint();
+        });
+    }
+
+    let needs_rebuild = translation_arrived
+        || ui_state.cached_uri != cur_uri
         || ui_state.cached_max_chars != cur_max
         || ui_state.cached_synced != synced
         || (ui_state.chunks.is_empty() && !raw_lines.is_empty());
 
     let mut snap = false;
     if needs_rebuild {
+        let owned_lines: Option<Vec<Line>> = if ui_state.translate_enabled
+            && cur_uri.is_some()
+            && ui_state.translated_uri == cur_uri
+            && let Some(tr) = &ui_state.translated_lines
+            && tr.len() == raw_lines.len()
+        {
+            Some(
+                raw_lines
+                    .iter()
+                    .zip(tr.iter())
+                    .map(|(orig, translated)| Line {
+                        at_ms: orig.at_ms,
+                        text: translated.clone(),
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let active_lines = owned_lines.as_deref().unwrap_or(raw_lines);
         ui_state.cached_uri = cur_uri;
         ui_state.cached_max_chars = cur_max;
         ui_state.cached_synced = synced;
-        ui_state.chunks = build_chunks(raw_lines, cur_max);
+        ui_state.chunks = build_chunks(active_lines, cur_max);
         ui_state.slots_key = None;
         ui_state.last_active_idx = -2;
         snap = true;
@@ -1939,6 +2217,17 @@ fn header_text_button(
     glyph: &str,
     chrome: f32,
 ) -> egui::Response {
+    header_text_button_colored(ui, rect, id, glyph, white(220.0), chrome)
+}
+
+fn header_text_button_colored(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: Id,
+    glyph: &str,
+    color: Color32,
+    chrome: f32,
+) -> egui::Response {
     let sense = if chrome > CHROME_LIVE_AT {
         Sense::click()
     } else {
@@ -1954,13 +2243,262 @@ fn header_text_button(
         );
     }
     ui.painter().text(
+        rect.center() + vec2(0.0, 1.5),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(15.0, bold_family()),
+        Color32::BLACK.gamma_multiply(0.80 * chrome),
+    );
+    ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
         FontId::new(15.0, bold_family()),
-        white(220.0).gamma_multiply(chrome),
+        color.gamma_multiply(chrome),
     );
     resp
+}
+
+#[derive(serde::Deserialize)]
+struct GroqResponse {
+    choices: Vec<GroqChoice>,
+}
+
+#[derive(serde::Deserialize)]
+struct GroqChoice {
+    message: GroqMessage,
+}
+
+#[derive(serde::Deserialize)]
+struct GroqMessage {
+    content: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TranslationOutput {
+    lines: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct GroqModelsResponse {
+    data: Vec<GroqModelEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct GroqModelEntry {
+    id: String,
+    #[serde(default = "default_true")]
+    active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn fetch_groq_chat_models(client: &reqwest::blocking::Client, api_key: &str) -> Vec<String> {
+    let Ok(resp) = client
+        .get(GROQ_MODELS_ENDPOINT)
+        .bearer_auth(api_key)
+        .send()
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(parsed) = resp.json::<GroqModelsResponse>() else {
+        return Vec::new();
+    };
+    parsed
+        .data
+        .into_iter()
+        .filter(|m| {
+            let id = m.id.to_ascii_lowercase();
+            m.active
+                && !id.contains("whisper")
+                && !id.contains("guard")
+                && !id.contains("safety")
+                && !id.contains("orpheus")
+                && !id.contains("tts")
+                && !id.contains("playai")
+        })
+        .map(|m| m.id)
+        .collect()
+}
+
+/// Translates synced lyric lines in one batch using Groq's OpenAI-compatible API.
+/// Falls back to querying `/openai/v1/models` if preset models return 404. Never logs credentials.
+pub fn translate_lines_groq(
+    api_key: &str,
+    lines: &[String],
+    target_lang: &str,
+) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let non_empty: Vec<(usize, &str)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let t = l.trim();
+            (!t.is_empty()).then_some((i, t))
+        })
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(lines.to_vec());
+    }
+    let numbered: Vec<String> = non_empty
+        .iter()
+        .enumerate()
+        .map(|(i, (_, text))| format!("{i}: {text}"))
+        .collect();
+    let prompt = format!(
+        "Traduce esta letra de canción al idioma '{target_lang}', adaptando modismos y jerga de forma natural, preservando el tono.\n\
+         Responde SOLO con un objeto JSON de la forma {{\"lines\": [...]}} que contenga exactamente {n} strings, \
+         en el mismo orden, uno por cada línea numerada abajo. No fusiones líneas ni omitas ninguna.\n\n{body}",
+        n = non_empty.len(),
+        body = numbered.join("\n"),
+    );
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Error creando cliente HTTP: {e}"))?;
+
+    let mut candidates: Vec<String> = GROQ_MODELS.iter().map(|s| (*s).to_string()).collect();
+    let mut fetched_live = false;
+    let mut last_err = String::new();
+    let mut idx = 0;
+
+    while idx < candidates.len() {
+        let model = &candidates[idx];
+        idx += 1;
+        let req_body = serde_json::json!({
+            "model": model,
+            "temperature": 0.2,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Eres un traductor experto de letras de canciones. Responde únicamente con un objeto JSON válido {\"lines\": [...]} sin texto adicional ni bloques markdown."
+                },
+                { "role": "user", "content": prompt }
+            ]
+        });
+        let resp = client
+            .post(GROQ_ENDPOINT)
+            .bearer_auth(api_key)
+            .json(&req_body)
+            .send()
+            .map_err(|e| format!("Error de red con Groq: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            return Err("Groq rate-limit (429): intenta en unos segundos".to_string());
+        }
+        if status.as_u16() == 401 {
+            return Err("GROQ_API_KEY inválida (401)".to_string());
+        }
+        if status.as_u16() == 404 {
+            let body = resp.text().unwrap_or_default();
+            last_err = format!("404 ({model}): {}", body.chars().take(140).collect::<String>());
+            if !fetched_live && idx >= candidates.len() {
+                fetched_live = true;
+                for live_id in fetch_groq_chat_models(&client, api_key) {
+                    if !candidates.contains(&live_id) {
+                        candidates.push(live_id);
+                    }
+                }
+            }
+            continue;
+        }
+        if !status.is_success() {
+            let body = resp.text().unwrap_or_default();
+            return Err(format!(
+                "Groq HTTP {}: {}",
+                status.as_u16(),
+                body.chars().take(140).collect::<String>()
+            ));
+        }
+        let parsed_resp: GroqResponse = resp
+            .json()
+            .map_err(|e| format!("Respuesta inválida de Groq: {e}"))?;
+        let content = parsed_resp
+            .choices
+            .first()
+            .map(|c| c.message.content.as_str())
+            .unwrap_or_default();
+        let json_slice = extract_json_object(content);
+        let out: TranslationOutput = serde_json::from_str(json_slice)
+            .map_err(|e| format!("JSON inválido de Groq: {e}"))?;
+        if out.lines.len() != non_empty.len() {
+            return Err(format!(
+                "Groq devolvió {} líneas en lugar de {}",
+                out.lines.len(),
+                non_empty.len()
+            ));
+        }
+        let mut result = vec![String::new(); lines.len()];
+        for ((orig_idx, _), translated) in non_empty.into_iter().zip(out.lines.into_iter()) {
+            result[orig_idx] = translated;
+        }
+        return Ok(result);
+    }
+    Err(last_err)
+}
+
+fn extract_json_object(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start <= end
+    {
+        return &trimmed[start..=end];
+    }
+    trimmed
+}
+
+fn resolve_groq_api_key(key_file: &std::path::Path) -> Option<String> {
+    std::env::var("GROQ_API_KEY")
+        .or_else(|_| std::env::var("SPOTIFAST_GROQ_API_KEY"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(key_file)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn translation_cache_path(
+    lyrics_cache_dir: &std::path::Path,
+    uri: &str,
+    lang: &str,
+) -> std::path::PathBuf {
+    let safe_uri: String = uri
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let safe_lang: String = lang
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    lyrics_cache_dir
+        .join("translations")
+        .join(format!("{safe_uri}_{safe_lang}.json"))
+}
+
+fn load_cached_translation(path: &std::path::Path, expected_len: usize) -> Option<Vec<String>> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<String> = serde_json::from_str(&data).ok()?;
+    (lines.len() == expected_len).then_some(lines)
+}
+
+fn save_cached_translation(path: &std::path::Path, lines: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(lines) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 fn notch_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
