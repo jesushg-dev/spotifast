@@ -2347,22 +2347,38 @@ pub fn translate_lines_groq(
     if non_empty.is_empty() {
         return Ok(lines.to_vec());
     }
-    let numbered: Vec<String> = non_empty
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .build()
+        .map_err(|e| format!("Error creando cliente HTTP: {e}"))?;
+
+    let mut result = vec![String::new(); lines.len()];
+    for batch in non_empty.chunks(25) {
+        let translated = translate_batch_groq(&client, api_key, batch, target_lang)?;
+        for ((orig_idx, _), text) in batch.iter().zip(translated.into_iter()) {
+            result[*orig_idx] = text;
+        }
+    }
+    Ok(result)
+}
+
+fn translate_batch_groq(
+    client: &reqwest::blocking::Client,
+    api_key: &str,
+    batch: &[(usize, &str)],
+    target_lang: &str,
+) -> Result<Vec<String>, String> {
+    let numbered: Vec<String> = batch
         .iter()
         .enumerate()
         .map(|(i, (_, text))| format!("{i}: {text}"))
         .collect();
     let prompt = format!(
-        "Traduce esta letra de canción al idioma '{target_lang}', adaptando modismos y jerga de forma natural, preservando el tono.\n\
-         Responde SOLO con un objeto JSON de la forma {{\"lines\": [...]}} que contenga exactamente {n} strings, \
-         en el mismo orden, uno por cada línea numerada abajo. No fusiones líneas ni omitas ninguna.\n\n{body}",
-        n = non_empty.len(),
+        "Traduce estas {n} líneas de canción al idioma '{target_lang}', adaptando modismos y jerga de forma natural.\n\
+         Responde SOLO con un objeto JSON válido {{\"lines\": [...]}} con exactamente {n} strings en el mismo orden. No fusiones ni omitas líneas.\n\n{body}",
+        n = batch.len(),
         body = numbered.join("\n"),
     );
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("Error creando cliente HTTP: {e}"))?;
 
     let mut candidates: Vec<String> = GROQ_MODELS.iter().map(|s| (*s).to_string()).collect();
     let mut fetched_live = false;
@@ -2372,17 +2388,21 @@ pub fn translate_lines_groq(
     while idx < candidates.len() {
         let model = &candidates[idx];
         idx += 1;
-        let req_body = serde_json::json!({
+        let mut req_body = serde_json::json!({
             "model": model,
             "temperature": 0.2,
+            "max_tokens": 4096,
             "messages": [
                 {
                     "role": "system",
-                    "content": "Eres un traductor experto de letras de canciones. Responde únicamente con un objeto JSON válido {\"lines\": [...]} sin texto adicional ni bloques markdown."
+                    "content": "Eres un traductor de letras de canciones. Responde únicamente con JSON válido {\"lines\": [...]} sin markdown ni texto adicional."
                 },
                 { "role": "user", "content": prompt }
             ]
         });
+        if model.contains("gpt-oss") {
+            req_body["reasoning_effort"] = serde_json::json!("low");
+        }
         let resp = client
             .post(GROQ_ENDPOINT)
             .bearer_auth(api_key)
@@ -2398,10 +2418,10 @@ pub fn translate_lines_groq(
         }
         if status.as_u16() == 404 {
             let body = resp.text().unwrap_or_default();
-            last_err = format!("404 ({model}): {}", body.chars().take(140).collect::<String>());
+            last_err = format!("404 ({model}): {}", body.chars().take(120).collect::<String>());
             if !fetched_live && idx >= candidates.len() {
                 fetched_live = true;
-                for live_id in fetch_groq_chat_models(&client, api_key) {
+                for live_id in fetch_groq_chat_models(client, api_key) {
                     if !candidates.contains(&live_id) {
                         candidates.push(live_id);
                     }
@@ -2411,35 +2431,42 @@ pub fn translate_lines_groq(
         }
         if !status.is_success() {
             let body = resp.text().unwrap_or_default();
-            return Err(format!(
-                "Groq HTTP {}: {}",
+            last_err = format!(
+                "Groq HTTP {} ({model}): {}",
                 status.as_u16(),
-                body.chars().take(140).collect::<String>()
-            ));
+                body.chars().take(120).collect::<String>()
+            );
+            continue;
         }
-        let parsed_resp: GroqResponse = resp
-            .json()
-            .map_err(|e| format!("Respuesta inválida de Groq: {e}"))?;
+        let parsed_resp: GroqResponse = match resp.json() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Respuesta inválida ({model}): {e}");
+                continue;
+            }
+        };
         let content = parsed_resp
             .choices
             .first()
             .map(|c| c.message.content.as_str())
             .unwrap_or_default();
         let json_slice = extract_json_object(content);
-        let out: TranslationOutput = serde_json::from_str(json_slice)
-            .map_err(|e| format!("JSON inválido de Groq: {e}"))?;
-        if out.lines.len() != non_empty.len() {
-            return Err(format!(
-                "Groq devolvió {} líneas en lugar de {}",
+        let out: TranslationOutput = match serde_json::from_str(json_slice) {
+            Ok(o) => o,
+            Err(e) => {
+                last_err = format!("JSON inválido ({model}): {e}");
+                continue;
+            }
+        };
+        if out.lines.len() != batch.len() {
+            last_err = format!(
+                "{model} devolvió {} líneas en lugar de {}",
                 out.lines.len(),
-                non_empty.len()
-            ));
+                batch.len()
+            );
+            continue;
         }
-        let mut result = vec![String::new(); lines.len()];
-        for ((orig_idx, _), translated) in non_empty.into_iter().zip(out.lines.into_iter()) {
-            result[orig_idx] = translated;
-        }
-        return Ok(result);
+        return Ok(out.lines);
     }
     Err(last_err)
 }
