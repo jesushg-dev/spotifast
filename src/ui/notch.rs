@@ -40,9 +40,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout, Margin,
-    Painter, Pos2, Rect, ResizeDirection, Response, RichText, Sense, Shape, Stroke, Ui, Vec2,
-    ViewportBuilder, ViewportCommand, ViewportId, pos2,
+    Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin,
+    Modifiers, Painter, Pos2, Rect, ResizeDirection, Response, RichText, Sense, Shape, Stroke, Ui,
+    Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2,
     text::{LayoutJob, TextFormat, TextWrapping},
     vec2,
 };
@@ -57,8 +57,23 @@ const MINI_DEFAULT_SIZE: Vec2 = vec2(360.0, 420.0);
 const MINI_MIN_SIZE: Vec2 = vec2(160.0, 90.0);
 const MINI_MAX_SIZE: Vec2 = vec2(1200.0, 1000.0);
 const COLLAPSE_GRACE: Duration = Duration::from_millis(220);
-const SYNC_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 const ANIM_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+/// How often a visible progress bar and its times move while a song plays.
+/// The overlay is an immediate viewport, so each of its frames is also a
+/// frame of the main window: it only asks for the frames it needs.
+const PROGRESS_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Longest wait between frames while a song plays, even with nothing due.
+const PLAYING_REPAINT_CEILING: Duration = Duration::from_secs(1);
+/// The pinned notch's lyric lines: their size, and the least a long line
+/// shrinks to before it is cut short.
+const NOTCH_PRIMARY_SIZE: f32 = 14.5;
+const NOTCH_PRIMARY_MIN_SIZE: f32 = 11.0;
+const NOTCH_UPCOMING_SIZE: f32 = 11.5;
+const NOTCH_UPCOMING_MIN_SIZE: f32 = 10.0;
+/// Height of the pinned notch's row of controls.
+const NOTCH_CONTROLS_H: f32 = 34.0;
+/// The overlay's own show/hide shortcut, as the main window's handler reads it.
+const NOTCH_SHORTCUT: &str = super::keys::platform_shortcut("Ctrl+Shift+L", "Cmd+Shift+L");
 const SPOTIFY_GREEN: Color32 = Color32::from_rgb(30, 215, 96);
 const DEFAULT_TINT: Color32 = Color32::from_rgb(75, 63, 184);
 
@@ -110,6 +125,10 @@ const PLAY_BTN: f32 = 34.0;
 const CTRL_GAP: f32 = 6.0;
 /// `.icon svg { width: 16px }`
 const ICON_GLYPH: f32 = 16.0;
+/// Width of each button in the mini player's header.
+const HEADER_BTN_STEP: f32 = 24.0;
+/// Room the song title keeps in the header before buttons give way to it.
+const HEADER_TITLE_MIN_W: f32 = 56.0;
 
 // ── Mini player: transitions (all `cubic-bezier(.2, .8, .2, 1)`, in seconds) ──
 /// `transition: --c .8s`
@@ -284,7 +303,21 @@ const FONT_SCALE_STEP: f32 = 0.10;
 const GROQ_ENDPOINT: &str = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_MODELS_ENDPOINT: &str = "https://api.groq.com/openai/v1/models";
 const GROQ_MODELS: &[&str] = &["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
-const TRANSLATE_LANGS: &[&str] = &["es", "en", "nl", "pt", "fr", "de", "it", "ja"];
+/// Translation targets: the code sent to Groq, and the language's own name.
+const TRANSLATE_LANGS: &[(&str, &str)] = &[
+    ("es", "Español"),
+    ("en", "English"),
+    ("nl", "Nederlands"),
+    ("pt", "Português"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("it", "Italiano"),
+    ("ja", "日本語"),
+];
+
+fn is_translate_lang(code: &str) -> bool {
+    TRANSLATE_LANGS.iter().any(|(known, _)| *known == code)
+}
 
 fn default_font_scale() -> f32 {
     1.0
@@ -294,7 +327,7 @@ fn default_translate_lang() -> String {
     "es".to_string()
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct NotchPrefs {
     free_mode: bool,
     always_on_top: bool,
@@ -309,10 +342,22 @@ struct NotchPrefs {
 }
 
 fn prefs_id() -> Id {
-    Id::new("spotifast-lyrics-notch-prefs")
+    Id::unique("spotifast-lyrics-notch-prefs")
 }
 
-#[derive(Clone, Debug)]
+/// A finished translation, as a worker thread hands it back.
+#[derive(Debug)]
+struct TranslationDone {
+    uri: String,
+    lang: String,
+    result: Result<Vec<String>, String>,
+}
+
+/// The overlay's state lives behind an `Arc` in egui's memory, so a frame
+/// borrows it instead of cloning every chunk, slot and tween in and out.
+type SharedNotchState = Arc<Mutex<NotchUiState>>;
+
+#[derive(Debug)]
 struct NotchUiState {
     free_mode: bool,
     always_on_top: bool,
@@ -327,6 +372,13 @@ struct NotchUiState {
     cached_uri: Option<String>,
     cached_max_chars: usize,
     cached_synced: bool,
+    /// How many source lines the chunks were built from: a new song's
+    /// lyrics always pass through loading (no lines), so this tells them
+    /// apart from the last song's even under the same URI.
+    cached_lines_len: usize,
+    /// Set when the shown text changes without its key changing (the
+    /// translation arrived, was turned on or off, or changed language).
+    chunks_dirty: bool,
     chunks: Vec<LyricChunk>,
     /// `(offset_y, height)` of every chunk at full size; depends only on
     /// `chunks`, the font size and the wrap width, so it is cached.
@@ -335,6 +387,9 @@ struct NotchUiState {
     last_active_idx: isize,
     scroll_tw: Tween,
     scroll_initialized: bool,
+    /// Size of the stage the lyrics are laid out for (see `layout_h` in
+    /// `draw_mini_player`). Only a real resize changes it, not the controls
+    /// fading in and out.
     last_stage_w: f32,
     last_stage_h: f32,
     /// Animated background tint (`transition: --c .8s`), one tween per RGB channel.
@@ -349,6 +404,17 @@ struct NotchUiState {
     /// The progress bar is being dragged (keeps the controls visible even if the
     /// pointer leaves the window while dragging).
     seek_dragging: bool,
+    /// Where the progress bar is being dragged to, 0..=1. The bar and the
+    /// time follow it, and the seek is sent once, on release, like the
+    /// player bar's slider: a seek every frame would flood the player (and,
+    /// for another device, the Web API).
+    seek_preview: Option<f32>,
+    /// Frames to wait before trusting the OS-reported geometry again, after
+    /// a size and position were just sent: until the window has moved, it
+    /// still reports the pinned notch's rectangle.
+    geometry_hold: u8,
+    /// What was last written to egui's persisted memory.
+    saved_prefs: Option<NotchPrefs>,
     /// Latest known on-screen size & position of the free-mode window, seeded
     /// from `NotchPrefs` on load and refreshed every frame from the OS while
     /// it's open (see `draw_mini_player`). This is what gets written back to
@@ -359,13 +425,22 @@ struct NotchUiState {
     translate_lang: String,
     lyrics_cache_dir: std::path::PathBuf,
     groq_key_file: std::path::PathBuf,
+    /// The key, once found or typed, so no request reads the file again
+    /// and none races the thread that saves it.
+    groq_key: Option<String>,
     show_key_input: bool,
+    /// Give the key field the keyboard on the frame the prompt opens.
+    key_prompt_focus: bool,
     key_draft: String,
     translated_uri: Option<String>,
     translated_lines: Option<Vec<String>>,
-    translate_in_flight: Option<String>,
+    /// `(uri, lang)` of the request in flight.
+    translate_in_flight: Option<(String, String)>,
     translate_error: Option<String>,
-    translate_rx: Arc<Mutex<Option<(String, Result<Vec<String>, String>)>>>,
+    /// The song whose translation failed: it is not asked for again until
+    /// the user retries, but the next song is.
+    translate_failed_uri: Option<String>,
+    translate_rx: Arc<Mutex<Vec<TranslationDone>>>,
 }
 
 impl Default for NotchUiState {
@@ -383,6 +458,8 @@ impl Default for NotchUiState {
             cached_uri: None,
             cached_max_chars: 0,
             cached_synced: false,
+            cached_lines_len: 0,
+            chunks_dirty: false,
             chunks: Vec::new(),
             slots: Vec::new(),
             slots_key: None,
@@ -397,19 +474,102 @@ impl Default for NotchUiState {
             chrome: Tween::new(0.0),
             last_hover: None,
             seek_dragging: false,
+            seek_preview: None,
+            geometry_hold: 0,
+            saved_prefs: None,
             mini_geometry: None,
             translate_enabled: false,
             translate_lang: default_translate_lang(),
             lyrics_cache_dir: std::env::temp_dir().join("spotifast-lyrics"),
             groq_key_file: std::env::temp_dir().join("spotifast-groq-key"),
+            groq_key: None,
             show_key_input: false,
+            key_prompt_focus: false,
             key_draft: String::new(),
             translated_uri: None,
             translated_lines: None,
             translate_in_flight: None,
             translate_error: None,
-            translate_rx: Arc::new(Mutex::new(None)),
+            translate_failed_uri: None,
+            translate_rx: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+}
+
+impl NotchUiState {
+    /// The translation of `uri`'s lyrics, when it is on, ready, and still
+    /// lines up with the `expected_len` source lines.
+    fn translated_lines_for(&self, uri: Option<&str>, expected_len: usize) -> Option<&[String]> {
+        if !self.translate_enabled || uri.is_none() || self.translated_uri.as_deref() != uri {
+            return None;
+        }
+        self.translated_lines
+            .as_deref()
+            .filter(|lines| lines.len() == expected_len)
+    }
+
+    fn set_translate_lang(&mut self, code: &str) {
+        if self.translate_lang == code {
+            return;
+        }
+        self.translate_lang = code.to_string();
+        self.translated_uri = None;
+        self.translated_lines = None;
+        self.translate_error = None;
+        self.translate_failed_uri = None;
+        self.chunks_dirty = true;
+    }
+
+    fn open_key_prompt(&mut self) {
+        self.show_key_input = true;
+        self.key_prompt_focus = true;
+    }
+
+    /// The key from the environment or the saved file, read once and kept.
+    fn known_groq_key(&mut self) -> Option<&str> {
+        if self.groq_key.is_none() {
+            self.groq_key = resolve_groq_api_key(&self.groq_key_file);
+        }
+        self.groq_key.as_deref()
+    }
+
+    /// The `T` button: retry a failed song, or turn translation on or off.
+    /// Without a key it opens the prompt to paste one.
+    fn click_translate(&mut self) {
+        let has_key = self.known_groq_key().is_some();
+        if self.translate_error.is_some() {
+            self.translate_error = None;
+            self.translate_failed_uri = None;
+            self.translate_enabled = true;
+        } else {
+            self.translate_enabled = !self.translate_enabled;
+        }
+        self.chunks_dirty = true;
+        if self.translate_enabled && !has_key {
+            self.open_key_prompt();
+        }
+    }
+
+    /// Keeps the pasted key for this run and saves it, privately and
+    /// atomically, off the UI thread.
+    fn save_key_draft(&mut self) {
+        let key = self.key_draft.trim().to_string();
+        self.key_draft.clear();
+        if key.is_empty() {
+            return;
+        }
+        self.groq_key = Some(key.clone());
+        let path = self.groq_key_file.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = fastframe_file::write_private(&path, key) {
+                log::warn!("couldn't save the Groq API key: {err}");
+            }
+        });
+        self.show_key_input = false;
+        self.translate_enabled = true;
+        self.translate_error = None;
+        self.translate_failed_uri = None;
+        self.chunks_dirty = true;
     }
 }
 
@@ -515,9 +675,12 @@ fn active_chunk_index(chunks: &[LyricChunk], position_ms: u32) -> isize {
 }
 
 /// Resolves `(primary_text, upcoming_or_subtitle)` for the compact pinned notch.
+/// `translated`, when given, holds one translated line per lyric line and
+/// replaces the words shown (an empty translation keeps the original).
 pub fn resolve_display_text(
     now: Option<&NowPlaying>,
     lyrics: &Loadable<Option<Lyrics>>,
+    translated: Option<&[String]>,
 ) -> (String, Option<String>) {
     let Some(now) = now else {
         return ("Spotifast".to_string(), None);
@@ -539,27 +702,30 @@ pub fn resolve_display_text(
         && let Loadable::Loaded(Some(lyrics)) = lyrics
         && lyrics.synced
     {
+        let translated = translated.filter(|t| t.len() == lyrics.lines.len());
+        // The words of line `i`, translated when there is a translation.
+        let text_of = |i: usize| -> &str {
+            let original = lyrics.lines.get(i).map_or("", |l| l.text.trim());
+            translated
+                .and_then(|t| t.get(i))
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty() && !original.is_empty())
+                .unwrap_or(original)
+        };
+        let next_after = |from: usize| {
+            (from..lyrics.lines.len())
+                .map(text_of)
+                .find(|t| !t.is_empty())
+                .map(str::to_string)
+        };
         if let Some(idx) = lyrics.active_line(now.position_ms) {
-            let current = lyrics
-                .lines
-                .get(idx)
-                .map(|l| l.text.trim())
+            let current = Some(text_of(idx))
                 .filter(|t| !t.is_empty())
                 .unwrap_or("♪")
                 .to_string();
-            let upcoming = lyrics
-                .lines
-                .get(idx + 1..)
-                .and_then(|rest| rest.iter().find(|l| !l.text.trim().is_empty()))
-                .map(|l| l.text.clone());
-            return (current, upcoming);
+            return (current, next_after(idx + 1));
         }
-        let first_upcoming = lyrics
-            .lines
-            .iter()
-            .find(|l| !l.text.trim().is_empty())
-            .map(|l| l.text.clone());
-        return ("♪".to_string(), first_upcoming);
+        return ("♪".to_string(), next_after(0));
     }
 
     (track_label, None)
@@ -572,28 +738,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 
     let now_instant = Instant::now();
-    let state_id = Id::new("spotifast-lyrics-notch-state");
-    let mut ui_state = ctx
-        .data(|data| data.get_temp::<NotchUiState>(state_id))
-        .unwrap_or_else(|| {
-            // First frame this run: seed from whatever was saved last time
-            // (free/pinned mode, pin state, mini-player geometry) instead of
-            // always starting pinned with the hardcoded default size.
-            let mut st = NotchUiState::default();
-            if let Some(prefs) = ctx.data_mut(|d| d.get_persisted::<NotchPrefs>(prefs_id())) {
-                st.free_mode = prefs.free_mode;
-                st.always_on_top = prefs.always_on_top;
-                st.font_scale = prefs.font_scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
-                st.translate_enabled = prefs.translate_enabled;
-                if TRANSLATE_LANGS.contains(&prefs.translate_lang.as_str()) {
-                    st.translate_lang = prefs.translate_lang;
-                }
-                st.mini_geometry = Some((prefs.mini_size, prefs.mini_pos));
-            }
-            st
-        });
-    ui_state.lyrics_cache_dir = app.dirs.lyrics_cache_dir();
-    ui_state.groq_key_file = app.dirs.state.join("groq_api_key");
+    let state_id = Id::unique("spotifast-lyrics-notch-state");
+    let shared = match ctx.data(|data| data.get_temp::<SharedNotchState>(state_id)) {
+        Some(shared) => shared,
+        None => {
+            let shared = Arc::new(Mutex::new(seed_state(app, ctx)));
+            ctx.data_mut(|data| data.insert_temp(state_id, Arc::clone(&shared)));
+            shared
+        }
+    };
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ui_state: &mut NotchUiState = &mut guard;
 
     let monitor_size = ctx
         .input(|i| i.viewport().monitor_size)
@@ -631,7 +788,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 
     let now_playing = app.now_playing();
+    // Lyrics still loading, or left over from another song, are not this
+    // song's: showing (or translating and caching) them under its URI
+    // would be wrong.
+    let loading = Loadable::Loading;
+    let lyrics = if now_playing.as_ref().map(|n| n.uri.as_str()) == app.lyrics_uri.as_deref() {
+        &app.lyrics
+    } else {
+        &loading
+    };
     let tint = app.now_playing_tint().unwrap_or(DEFAULT_TINT);
+    let can_control = now_playing.as_ref().is_some_and(|n| n.can_control);
+
+    update_translation(ctx, ui_state, now_playing.as_ref(), lyrics);
+
     let mut emitted_actions: Vec<Action> = Vec::new();
     let mut next_hovered = false;
     let mut toggle_free_mode = false;
@@ -646,6 +816,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if v_ctx.input(|i| i.viewport().close_requested()) {
                 emitted_actions.push(Action::ToggleLyricsNotch);
             }
+            handle_overlay_keys(&v_ctx, ui_state, can_control, &mut emitted_actions);
 
             if ui_state.last_free_mode != ui_state.free_mode {
                 v_ctx.send_viewport_cmd(ViewportCommand::Resizable(ui_state.free_mode));
@@ -666,6 +837,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                     v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
                     v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                    ui_state.mini_geometry = Some((size, pos));
+                    ui_state.geometry_hold = 3;
                     ui_state.scroll_initialized = false;
                     ui_state.last_hover = Some(now_instant);
                 } else {
@@ -675,16 +848,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui_state.last_free_mode = ui_state.free_mode;
             }
 
-            if ui_state.last_always_on_top != ui_state.always_on_top || !ui_state.free_mode {
+            if ui_state.last_always_on_top != ui_state.always_on_top {
                 let target_level = if ui_state.free_mode && !ui_state.always_on_top {
                     egui::WindowLevel::Normal
                 } else {
                     egui::WindowLevel::AlwaysOnTop
                 };
-                if ui_state.last_always_on_top != ui_state.always_on_top {
-                    v_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(target_level));
-                    ui_state.last_always_on_top = ui_state.always_on_top;
-                }
+                v_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(target_level));
+                ui_state.last_always_on_top = ui_state.always_on_top;
             }
 
             if ui_state.free_mode {
@@ -693,9 +864,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &v_ctx,
                     now_instant,
                     now_playing.as_ref(),
-                    &app.lyrics,
+                    lyrics,
                     tint,
-                    &mut ui_state,
+                    ui_state,
                     &mut emitted_actions,
                     &mut toggle_free_mode,
                     &mut toggle_pin,
@@ -709,10 +880,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 // reports this frame (a user drag or a corner-resize), not just
                 // the commands we last sent — so the moment the window closes
                 // (or the app does) the geometry we persist below is the real,
-                // current one. `inner_rect` is `None` for the first frame or two
-                // right after the viewport is created, so this only overwrites
-                // it once the backend has reported back.
-                if let Some(rect) = v_ctx.input(|i| i.viewport().inner_rect) {
+                // current one. Right after a size and position were sent the
+                // window still reports its old (pinned notch) rectangle, so
+                // those first frames keep the geometry that was asked for.
+                if ui_state.geometry_hold > 0 {
+                    ui_state.geometry_hold -= 1;
+                } else if let Some(rect) = v_ctx.input(|i| i.viewport().inner_rect) {
                     ui_state.mini_geometry = Some((rect.size(), rect.min));
                 }
             } else {
@@ -727,10 +900,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 next_hovered =
                     v_ctx.pointer_hover_pos().is_some() || ui.rect_contains_pointer(ui.max_rect());
 
+                let translated = match lyrics {
+                    Loadable::Loaded(Some(l)) => ui_state.translated_lines_for(
+                        now_playing.as_ref().map(|n| n.uri.as_str()),
+                        l.lines.len(),
+                    ),
+                    _ => None,
+                };
                 draw_pinned_notch(
                     ui,
                     now_playing.as_ref(),
-                    &app.lyrics,
+                    lyrics,
+                    translated,
                     ui_state.expanded,
                     &mut emitted_actions,
                     &mut toggle_free_mode,
@@ -763,14 +944,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
 
-    let is_playing = now_playing.as_ref().is_some_and(|n| n.playing);
-    let keep_repainting = is_playing || ui_state.hover_leave_at.is_some();
-
-    // Save what's worth remembering next run: mode, pin, and the mini
-    // player's last known geometry (falls back to the default spot if it has
-    // never been opened yet). `insert_persisted` is just a cheap write into
-    // egui's in-memory store — `eframe` is what actually flushes it to disk,
-    // on its own autosave timer — so doing this every frame costs nothing.
+    // Save what's worth remembering next run: mode, pin, font size,
+    // translation, and the mini player's last known geometry (falls back to
+    // the default spot if it has never been opened yet). `eframe` flushes
+    // egui's persisted memory to disk on its own autosave timer; this only
+    // touches that memory when something actually changed.
     let prefs = NotchPrefs {
         free_mode: ui_state.free_mode,
         always_on_top: ui_state.always_on_top,
@@ -785,27 +963,233 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             |(_, pos)| pos,
         ),
     };
-    ctx.data_mut(|data| data.insert_persisted(prefs_id(), prefs));
-
-    ctx.data_mut(|data| data.insert_temp(state_id, ui_state));
-    app.actions.extend(emitted_actions);
-
-    if animating {
-        ctx.request_repaint_after(ANIM_REPAINT_INTERVAL);
-    } else if keep_repainting {
-        ctx.request_repaint_after(SYNC_REPAINT_INTERVAL);
+    if ui_state.saved_prefs.as_ref() != Some(&prefs) {
+        ctx.data_mut(|data| data.insert_persisted(prefs_id(), prefs.clone()));
+        ui_state.saved_prefs = Some(prefs);
     }
+
+    if let Some(wake) = next_repaint(
+        ui_state,
+        now_playing.as_ref(),
+        lyrics,
+        animating,
+        now_instant,
+    ) {
+        ctx.request_repaint_after(wake);
+    }
+    app.actions.extend(emitted_actions);
+}
+
+/// The first frame this run: seed from whatever was saved last time (mode,
+/// pin, font size, translation, and the mini player's geometry) instead of
+/// always starting pinned with the hardcoded default size.
+fn seed_state(app: &App, ctx: &egui::Context) -> NotchUiState {
+    let mut st = NotchUiState {
+        lyrics_cache_dir: app.dirs.lyrics_cache_dir(),
+        groq_key_file: app.dirs.state.join("groq_api_key"),
+        ..NotchUiState::default()
+    };
+    if let Some(prefs) = ctx.data_mut(|d| d.get_persisted::<NotchPrefs>(prefs_id())) {
+        st.free_mode = prefs.free_mode;
+        st.always_on_top = prefs.always_on_top;
+        st.font_scale = prefs.font_scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+        st.translate_enabled = prefs.translate_enabled;
+        if is_translate_lang(&prefs.translate_lang) {
+            st.translate_lang = prefs.translate_lang.clone();
+        }
+        st.mini_geometry = Some((prefs.mini_size, prefs.mini_pos));
+        st.saved_prefs = Some(prefs);
+    }
+    st
+}
+
+/// Keys pressed while the overlay has the focus reach its own viewport, not
+/// the main window's shortcut handler, so it answers the ones that matter
+/// here itself: its show/hide shortcut, Space, and previous / next.
+fn handle_overlay_keys(
+    v_ctx: &egui::Context,
+    ui_state: &mut NotchUiState,
+    can_control: bool,
+    actions: &mut Vec<Action>,
+) {
+    let typing = v_ctx.text_edit_focused();
+    v_ctx.input_mut(|input| {
+        if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::L) {
+            actions.push(Action::ToggleLyricsNotch);
+        }
+        if ui_state.show_key_input && input.consume_key(Modifiers::NONE, Key::Escape) {
+            ui_state.show_key_input = false;
+            ui_state.key_draft.clear();
+        }
+        if typing || !can_control {
+            return;
+        }
+        for (modifiers, key, action) in [
+            (Modifiers::NONE, Key::Space, Action::TogglePlay),
+            (Modifiers::COMMAND, Key::ArrowLeft, Action::Previous),
+            (Modifiers::COMMAND, Key::ArrowRight, Action::Next),
+        ] {
+            if input.consume_key(modifiers, key) {
+                actions.push(action);
+            }
+        }
+    });
+}
+
+/// Time until the first of `times` after `position_ms`.
+fn next_change_in(times: impl IntoIterator<Item = u32>, position_ms: u32) -> Option<Duration> {
+    times
+        .into_iter()
+        .find(|&at| at > position_ms)
+        .map(|at| Duration::from_millis(u64::from(at - position_ms)))
+}
+
+/// When the overlay next needs a frame: soon while something animates;
+/// otherwise when the next lyric line starts, as often as a visible progress
+/// bar moves, and at least once a second while a song plays. Paused and
+/// untouched, it asks for none.
+fn next_repaint(
+    st: &NotchUiState,
+    now_playing: Option<&NowPlaying>,
+    lyrics: &Loadable<Option<Lyrics>>,
+    animating: bool,
+    now: Instant,
+) -> Option<Duration> {
+    let mut wake: Option<Duration> = None;
+    let mut sooner = |d: Duration| wake = Some(wake.map_or(d, |w| w.min(d)));
+    if animating {
+        sooner(ANIM_REPAINT_INTERVAL);
+    }
+    if let Some(until) = st.hover_leave_at {
+        sooner(until.saturating_duration_since(now));
+    }
+    if let Some(np) = now_playing.filter(|n| n.playing) {
+        let next_line = if st.free_mode && st.cached_synced {
+            next_change_in(st.chunks.iter().map(|c| c.at_ms), np.position_ms)
+        } else if let Loadable::Loaded(Some(l)) = lyrics
+            && l.synced
+        {
+            next_change_in(l.lines.iter().filter_map(|l| l.at_ms), np.position_ms)
+        } else {
+            None
+        };
+        if let Some(next) = next_line {
+            sooner(next);
+        }
+        let progress_shown = if st.free_mode {
+            st.chrome.value(now) > CHROME_HIDDEN_AT
+        } else {
+            st.expanded
+        };
+        if progress_shown {
+            sooner(PROGRESS_REPAINT_INTERVAL);
+        }
+        sooner(PLAYING_REPAINT_CEILING);
+    }
+    wake
+}
+
+/// Takes in finished translations and starts the next one (disk cache
+/// first, then Groq), once per song and language. It runs in both modes, so
+/// the pinned notch shows the translation too.
+fn update_translation(
+    ctx: &egui::Context,
+    st: &mut NotchUiState,
+    now_playing: Option<&NowPlaying>,
+    lyrics: &Loadable<Option<Lyrics>>,
+) {
+    let cur_uri = now_playing.map(|n| n.uri.as_str());
+    let finished = st
+        .translate_rx
+        .try_lock()
+        .map(|mut done| std::mem::take(&mut *done))
+        .unwrap_or_default();
+    for done in finished {
+        let key = (done.uri, done.lang);
+        if st.translate_in_flight.as_ref() == Some(&key) {
+            st.translate_in_flight = None;
+        }
+        let (uri, lang) = key;
+        // An earlier song or language: nobody is waiting for it any more.
+        if cur_uri != Some(uri.as_str()) || lang != st.translate_lang {
+            continue;
+        }
+        match done.result {
+            Ok(lines) => {
+                st.translated_uri = Some(uri);
+                st.translated_lines = Some(lines);
+                st.translate_error = None;
+                st.translate_failed_uri = None;
+                st.chunks_dirty = true;
+            }
+            Err(err) => {
+                st.translate_error = Some(err);
+                st.translate_failed_uri = Some(uri);
+            }
+        }
+    }
+
+    if !st.translate_enabled {
+        return;
+    }
+    let (Some(np), Loadable::Loaded(Some(lyrics))) = (now_playing, lyrics) else {
+        return;
+    };
+    if np.is_episode || lyrics.lines.is_empty() {
+        return;
+    }
+    let uri = np.uri.as_str();
+    let busy = st
+        .translate_in_flight
+        .as_ref()
+        .is_some_and(|(u, l)| u == uri && *l == st.translate_lang);
+    if busy
+        || st.translated_uri.as_deref() == Some(uri)
+        || st.translate_failed_uri.as_deref() == Some(uri)
+    {
+        return;
+    }
+
+    let lang = st.translate_lang.clone();
+    let cache_path = translation_cache_path(&st.lyrics_cache_dir, uri, &lang);
+    let key = st.groq_key.clone();
+    let key_file = st.groq_key_file.clone();
+    let source_lines: Vec<String> = lyrics.lines.iter().map(|l| l.text.clone()).collect();
+    let done = Arc::clone(&st.translate_rx);
+    let wake = ctx.clone();
+    let uri = uri.to_string();
+    st.translate_in_flight = Some((uri.clone(), lang.clone()));
+    st.translate_error = None;
+    std::thread::spawn(move || {
+        let result = if let Some(cached) = load_cached_translation(&cache_path, source_lines.len())
+        {
+            Ok(cached)
+        } else if let Some(key) = key.or_else(|| resolve_groq_api_key(&key_file)) {
+            let translated = translate_lines_groq(&key, &source_lines, &lang);
+            if let Ok(lines) = &translated {
+                save_cached_translation(&cache_path, lines);
+            }
+            translated
+        } else {
+            Err("Falta GROQ_API_KEY (clic en T para pegarla)".to_string())
+        };
+        if let Ok(mut finished) = done.lock() {
+            finished.push(TranslationDone { uri, lang, result });
+        }
+        wake.request_repaint();
+    });
 }
 
 fn draw_pinned_notch(
     ui: &mut egui::Ui,
     now_playing: Option<&NowPlaying>,
     lyrics: &Loadable<Option<Lyrics>>,
+    translated: Option<&[String]>,
     expanded: bool,
     emitted_actions: &mut Vec<Action>,
     toggle_free_mode: &mut bool,
 ) {
-    let (primary_text, upcoming_text) = resolve_display_text(now_playing, lyrics);
+    let (primary_text, upcoming_text) = resolve_display_text(now_playing, lyrics, translated);
     let is_playing = now_playing.is_some_and(|n| n.playing);
     let can_control = now_playing.is_some_and(|n| n.can_control);
     let progress = now_playing
@@ -830,10 +1214,20 @@ fn draw_pinned_notch(
     frame.show(ui, |ui| {
         ui.set_min_size(ui.available_size());
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            let width = ui.available_width();
+            // A long line shrinks a little before it is cut short, so the
+            // words being sung read whole whenever they can.
+            let primary_size = fitted_font_size(
+                ui,
+                &primary_text,
+                NOTCH_PRIMARY_SIZE,
+                NOTCH_PRIMARY_MIN_SIZE,
+                width,
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new(&primary_text)
-                        .size(14.5)
+                        .size(primary_size)
                         .strong()
                         .color(Color32::from_rgb(245, 246, 250)),
                 )
@@ -842,10 +1236,17 @@ fn draw_pinned_notch(
 
             if let Some(next_line) = &upcoming_text {
                 ui.add_space(3.0);
+                let size = fitted_font_size(
+                    ui,
+                    next_line,
+                    NOTCH_UPCOMING_SIZE,
+                    NOTCH_UPCOMING_MIN_SIZE,
+                    width,
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(next_line)
-                            .size(11.5)
+                            .size(size)
                             .color(Color32::from_rgb(156, 162, 174)),
                     )
                     .truncate(),
@@ -853,36 +1254,90 @@ fn draw_pinned_notch(
             }
 
             if expanded {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let controls_width = 172.0;
-                    let pad = ((ui.available_width() - controls_width) * 0.5).max(0.0);
-                    ui.add_space(pad);
+                ui.add_space(4.0);
+                let (row, _) =
+                    ui.allocate_exact_size(vec2(width, NOTCH_CONTROLS_H), Sense::hover());
+                // The same drawn icons as the mini player, so neither depends
+                // on the font having the media symbols.
+                let cy = row.center().y;
+                let rect_at = |x: f32, d: f32| Rect::from_center_size(pos2(x, cy), vec2(d, d));
+                let side = PLAY_BTN * 0.5 + CTRL_GAP + ICON_BTN * 0.5;
+                let cx = row.center().x;
+                if icon_button(
+                    ui,
+                    rect_at(cx - side, ICON_BTN),
+                    Id::unique("notch-prev"),
+                    Icon::Prev,
+                    Color32::WHITE,
+                    0.0,
+                    can_control,
+                    1.0,
+                )
+                .clicked()
+                {
+                    emitted_actions.push(Action::Previous);
+                }
+                if play_button(
+                    ui,
+                    rect_at(cx, PLAY_BTN),
+                    Id::unique("notch-play"),
+                    is_playing,
+                    can_control,
+                    1.0,
+                )
+                .clicked()
+                {
+                    emitted_actions.push(Action::TogglePlay);
+                }
+                if icon_button(
+                    ui,
+                    rect_at(cx + side, ICON_BTN),
+                    Id::unique("notch-next"),
+                    Icon::Next,
+                    Color32::WHITE,
+                    0.0,
+                    can_control,
+                    1.0,
+                )
+                .clicked()
+                {
+                    emitted_actions.push(Action::Next);
+                }
 
-                    ui.add_enabled_ui(can_control, |ui| {
-                        if notch_button(ui, "⏮").clicked() {
-                            emitted_actions.push(Action::Previous);
-                        }
-                        let play_glyph = if is_playing { "⏸" } else { "▶" };
-                        if notch_button(ui, play_glyph).clicked() {
-                            emitted_actions.push(Action::TogglePlay);
-                        }
-                        if notch_button(ui, "⏭").clicked() {
-                            emitted_actions.push(Action::Next);
-                        }
-                    });
+                let close_rect = rect_at(row.max.x - ICON_BTN * 0.5, ICON_BTN);
+                let expand_rect = rect_at(close_rect.min.x - ICON_BTN * 0.5, ICON_BTN);
+                if icon_button(
+                    ui,
+                    expand_rect,
+                    Id::unique("notch-expand"),
+                    Icon::Expand,
+                    white(220.0),
+                    0.0,
+                    true,
+                    1.0,
+                )
+                .on_hover_text("Abrir mini reproductor de letras (movible y redimensionable)")
+                .clicked()
+                {
+                    *toggle_free_mode = true;
+                }
+                if icon_button(
+                    ui,
+                    close_rect,
+                    Id::unique("notch-close"),
+                    Icon::Close,
+                    white(220.0),
+                    0.0,
+                    true,
+                    1.0,
+                )
+                .on_hover_text(format!("Cerrar la letra flotante ({NOTCH_SHORTCUT})"))
+                .clicked()
+                {
+                    emitted_actions.push(Action::ToggleLyricsNotch);
+                }
 
-                    if notch_button(ui, "⤢")
-                        .on_hover_text(
-                            "Abrir mini reproductor de letras (movible y redimensionable)",
-                        )
-                        .clicked()
-                    {
-                        *toggle_free_mode = true;
-                    }
-                });
-
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 let (bar_rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 3.0), Sense::hover());
                 let painter = ui.painter();
@@ -899,6 +1354,22 @@ fn draw_pinned_notch(
             }
         });
     });
+}
+
+/// The size, from `size` down to `min_size`, at which `text` fits `width` on
+/// one line. After the first frame the measurement is a galley cache hit.
+fn fitted_font_size(ui: &Ui, text: &str, size: f32, min_size: f32, width: f32) -> f32 {
+    let natural = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE)
+        .size()
+        .x;
+    if natural <= width || natural <= 0.0 {
+        size
+    } else {
+        // Glyph advances do not scale exactly with the size: keep a margin.
+        (size * width / natural * 0.98).max(min_size)
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1089,6 +1560,8 @@ enum Icon {
     Pause,
     Pin,
     Collapse,
+    Expand,
+    Close,
 }
 
 /// Draws the same SVG shapes the HTML uses (24×24 viewBox), scaled to `size`.
@@ -1174,6 +1647,25 @@ fn paint_icon(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32, 
             ] {
                 p.line_segment([map(seg[0].0, seg[0].1), map(seg[1].0, seg[1].1)], st);
             }
+        }
+        // Two arrows pointing outward ("open the mini player").
+        Icon::Expand => {
+            let st = Stroke::new(1.7, color);
+            for seg in [
+                [(10.0, 10.0), (4.0, 4.0)],
+                [(4.0, 4.0), (4.0, 9.5)],
+                [(4.0, 4.0), (9.5, 4.0)],
+                [(14.0, 14.0), (20.0, 20.0)],
+                [(20.0, 20.0), (20.0, 14.5)],
+                [(20.0, 20.0), (14.5, 20.0)],
+            ] {
+                p.line_segment([map(seg[0].0, seg[0].1), map(seg[1].0, seg[1].1)], st);
+            }
+        }
+        Icon::Close => {
+            let st = Stroke::new(1.8, color);
+            p.line_segment([map(6.0, 6.0), map(18.0, 18.0)], st);
+            p.line_segment([map(18.0, 6.0), map(6.0, 18.0)], st);
         }
     }
 }
@@ -1279,6 +1771,42 @@ fn play_button(ui: &Ui, rect: Rect, id: Id, playing: bool, enabled: bool, fade: 
     resp
 }
 
+/// The mini player's header buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderButton {
+    Close,
+    Collapse,
+    Pin,
+    FontUp,
+    FontDown,
+    Translate,
+    Language,
+}
+
+/// Right to left, most needed first: a narrow window drops them from the
+/// left end, so it never loses the way to close or dock it.
+const HEADER_BUTTONS: [HeaderButton; 7] = [
+    HeaderButton::Close,
+    HeaderButton::Collapse,
+    HeaderButton::Pin,
+    HeaderButton::FontUp,
+    HeaderButton::FontDown,
+    HeaderButton::Translate,
+    HeaderButton::Language,
+];
+
+/// The header buttons a window `win_w` wide has room for, keeping
+/// `HEADER_TITLE_MIN_W` for the song. The font pair shows whole or not at
+/// all (Ctrl+wheel still sizes the words).
+fn header_buttons(win_w: f32) -> &'static [HeaderButton] {
+    let room = ((win_w - 8.0 - HEADER_TITLE_MIN_W) / HEADER_BTN_STEP).floor();
+    let mut count = (room.max(0.0) as usize).clamp(2, HEADER_BUTTONS.len());
+    if HEADER_BUTTONS[count - 1] == HeaderButton::FontUp {
+        count -= 1;
+    }
+    &HEADER_BUTTONS[..count]
+}
+
 fn lyric_galley(
     painter: &Painter,
     text: &str,
@@ -1346,6 +1874,13 @@ fn draw_mini_player(
     let show_chrome = chrome > CHROME_HIDDEN_AT;
     let bg_alpha = IDLE_BG_ALPHA + (1.0 - IDLE_BG_ALPHA) * chrome;
 
+    // Ctrl+wheel (or a pinch) over the window sizes the lyrics, as it zooms
+    // a page, without reaching for the small header buttons.
+    let zoom = v_ctx.input(|i| i.zoom_delta());
+    if pointer_in && (zoom - 1.0).abs() > 1e-3 {
+        ui_state.font_scale = (ui_state.font_scale * zoom).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+    }
+
     // ── `transition: --c .8s` — ease the shown tint towards the album colour ─
     let target_tint = [tint.r() as f32, tint.g() as f32, tint.b() as f32];
     let mut shown = target_tint;
@@ -1385,10 +1920,30 @@ fn draw_mini_player(
     let show_times = win_w > HIDE_TIMES_AT_W;
     let full_header_h = if show_header { HEADER_H } else { 0.0 };
     let full_bar_h = if tall_window { BAR_H } else { BAR_H_COMPACT };
-    let header_h = if tall_window { full_header_h * chrome } else { 0.0 };
-    let bar_h = if tall_window { full_bar_h * chrome } else { 0.0 };
-    let idle_pad_y = if tall_window { 6.0 * (1.0 - chrome) } else { 6.0 };
+    let header_h = if tall_window {
+        full_header_h * chrome
+    } else {
+        0.0
+    };
+    let bar_h = if tall_window {
+        full_bar_h * chrome
+    } else {
+        0.0
+    };
+    let idle_pad_y = if tall_window {
+        6.0 * (1.0 - chrome)
+    } else {
+        6.0
+    };
     let stage_h = (win_h - header_h - bar_h - idle_pad_y * 2.0).max(24.0);
+    // The font size and the line breaks follow the stage as it is with the
+    // controls shown, not the animated one: hovering would otherwise resize
+    // the words and lay every line out again on each frame of the fade.
+    let layout_h = if tall_window {
+        (win_h - HEADER_H - BAR_H).max(24.0)
+    } else {
+        stage_h
+    };
 
     let header_rect = Rect::from_min_size(win_rect.min, vec2(win_w, full_header_h));
     let stage_rect = Rect::from_min_size(
@@ -1402,7 +1957,7 @@ fn draw_mini_player(
 
     // When idle (`!live`) or without a header, dragging the stage moves the window.
     if !show_header || !live {
-        let drag_resp = ui.interact(stage_rect, Id::new("mini-stage-drag"), Sense::drag());
+        let drag_resp = ui.interact(stage_rect, Id::unique("mini-stage-drag"), Sense::drag());
         if drag_resp.drag_started() {
             v_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
@@ -1411,6 +1966,7 @@ fn draw_mini_player(
     animating |= draw_lyrics_stage(
         ui,
         stage_rect,
+        layout_h,
         now,
         now_playing,
         lyrics,
@@ -1420,30 +1976,25 @@ fn draw_mini_player(
 
     // ── Row 1: header overlay (drawn after scrim so title & buttons sit on top) ─
     if show_header {
-        let header_btn_step = 24.0;
-        let btn = |i: f32| {
+        let buttons = header_buttons(win_w);
+        let btn = |i: usize| {
             Rect::from_center_size(
                 pos2(
-                    header_rect.max.x - 4.0 - header_btn_step * 0.5 - i * header_btn_step,
+                    header_rect.max.x - 4.0 - HEADER_BTN_STEP * 0.5 - i as f32 * HEADER_BTN_STEP,
                     header_rect.center().y,
                 ),
-                vec2(header_btn_step, ICON_BTN),
+                vec2(HEADER_BTN_STEP, ICON_BTN),
             )
         };
-        let lang_rect = btn(5.0);
-        let trans_rect = btn(4.0);
-        let dec_rect = btn(3.0);
-        let inc_rect = btn(2.0);
-        let pin_rect = btn(1.0);
-        let collapse_rect = btn(0.0);
+        let buttons_left = btn(buttons.len().saturating_sub(1)).min.x;
 
         let drag_right = if live {
-            lang_rect.min.x
+            buttons_left
         } else {
             header_rect.max.x
         };
         let drag_rect = Rect::from_min_max(header_rect.min, pos2(drag_right, header_rect.max.y));
-        let drag_resp = ui.interact(drag_rect, Id::new("mini-header-drag"), Sense::drag());
+        let drag_resp = ui.interact(drag_rect, Id::unique("mini-header-drag"), Sense::drag());
         if drag_resp.drag_started() {
             v_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
@@ -1482,7 +2033,7 @@ fn draw_mini_player(
                 );
             }
             job.wrap = TextWrapping::truncate_at_width(
-                (lang_rect.min.x - header_rect.min.x - 18.0).max(20.0),
+                (buttons_left - header_rect.min.x - 18.0).max(20.0),
             );
             let galley = ui.painter().layout_job(job);
             let text_pos = pos2(
@@ -1496,126 +2047,165 @@ fn draw_mini_player(
             );
             ui.painter().galley(text_pos, galley, meta_color);
 
-            let lang_label = ui_state.translate_lang.to_ascii_uppercase();
-            if header_text_button_colored(
-                ui,
-                lang_rect,
-                Id::new("mini-translate-lang"),
-                &lang_label,
-                white(220.0),
-                chrome,
-            )
-            .on_hover_text("Cambiar idioma de traducción (ES / EN / NL / PT / FR / DE / IT / JA)")
-            .clicked()
-            {
-                let cur_idx = TRANSLATE_LANGS
-                    .iter()
-                    .position(|&l| l == ui_state.translate_lang)
-                    .unwrap_or(0);
-                ui_state.translate_lang =
-                    TRANSLATE_LANGS[(cur_idx + 1) % TRANSLATE_LANGS.len()].to_string();
-                ui_state.translated_uri = None;
-                ui_state.translated_lines = None;
-                ui_state.translate_in_flight = None;
-                ui_state.translate_error = None;
-                ui_state.cached_max_chars = 0;
-            }
-
-            let (trans_glyph, trans_color) = if ui_state.translate_error.is_some() {
-                ("T!", Color32::from_rgb(255, 110, 90))
-            } else if ui_state.translate_in_flight.is_some() {
-                ("…", Color32::from_rgb(255, 200, 80))
-            } else if ui_state.translate_enabled {
-                ("T", SPOTIFY_GREEN)
-            } else {
-                ("T", white(220.0))
-            };
-            let trans_tip = if let Some(err) = &ui_state.translate_error {
-                err.as_str()
-            } else if ui_state.translate_in_flight.is_some() {
-                "Traduciendo con Groq…"
-            } else if ui_state.translate_enabled {
-                "Traducción IA (Groq) activa — clic para ver original"
-            } else {
-                "Traducir letra con Groq (GROQ_API_KEY)"
-            };
-            let trans_resp = header_text_button_colored(
-                ui,
-                trans_rect,
-                Id::new("mini-translate"),
-                trans_glyph,
-                trans_color,
-                chrome,
-            )
-            .on_hover_text(trans_tip);
-            if trans_resp.secondary_clicked() {
-                ui_state.show_key_input = !ui_state.show_key_input;
-            }
-            if trans_resp.clicked() {
-                if resolve_groq_api_key(&ui_state.groq_key_file).is_none() {
-                    ui_state.show_key_input = true;
-                    ui_state.translate_enabled = true;
-                    ui_state.translate_error = None;
-                } else {
-                    ui_state.translate_enabled = !ui_state.translate_enabled;
-                    ui_state.translate_error = None;
-                    ui_state.cached_max_chars = 0;
+            for (i, &button) in buttons.iter().enumerate() {
+                let rect = btn(i);
+                match button {
+                    HeaderButton::Close => {
+                        if icon_button(
+                            ui,
+                            rect,
+                            Id::unique("mini-close"),
+                            Icon::Close,
+                            white(230.0),
+                            0.0,
+                            true,
+                            chrome,
+                        )
+                        .on_hover_text(format!("Cerrar la letra flotante ({NOTCH_SHORTCUT})"))
+                        .clicked()
+                        {
+                            emitted_actions.push(Action::ToggleLyricsNotch);
+                        }
+                    }
+                    HeaderButton::Collapse => {
+                        if icon_button(
+                            ui,
+                            rect,
+                            Id::unique("mini-collapse"),
+                            Icon::Collapse,
+                            white(230.0),
+                            0.0,
+                            true,
+                            chrome,
+                        )
+                        .on_hover_text("Volver a la muesca fija arriba")
+                        .clicked()
+                        {
+                            *toggle_free_mode = true;
+                        }
+                    }
+                    HeaderButton::Pin => {
+                        let pinned = ui_state.always_on_top;
+                        let (pin_color, pin_rot) = if pinned {
+                            (SPOTIFY_GREEN, 0.0)
+                        } else {
+                            (white(0.75 * 255.0), 45.0_f32.to_radians())
+                        };
+                        if icon_button(
+                            ui,
+                            rect,
+                            Id::unique("mini-pin"),
+                            Icon::Pin,
+                            pin_color,
+                            pin_rot,
+                            true,
+                            chrome,
+                        )
+                        .on_hover_text(if pinned {
+                            "Fijada siempre encima (clic para soltar)"
+                        } else {
+                            "Fijar siempre encima"
+                        })
+                        .clicked()
+                        {
+                            *toggle_pin = true;
+                        }
+                    }
+                    HeaderButton::FontUp => {
+                        if header_text_button(ui, rect, Id::unique("mini-font-inc"), "+", chrome)
+                            .on_hover_text("Aumentar tamaño de letra (Ctrl+rueda)")
+                            .clicked()
+                        {
+                            ui_state.font_scale = (ui_state.font_scale + FONT_SCALE_STEP)
+                                .clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+                        }
+                    }
+                    HeaderButton::FontDown => {
+                        if header_text_button(ui, rect, Id::unique("mini-font-dec"), "−", chrome)
+                            .on_hover_text("Reducir tamaño de letra (Ctrl+rueda)")
+                            .clicked()
+                        {
+                            ui_state.font_scale = (ui_state.font_scale - FONT_SCALE_STEP)
+                                .clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+                        }
+                    }
+                    HeaderButton::Translate => {
+                        let (glyph, color) = if ui_state.translate_error.is_some() {
+                            ("T!", Color32::from_rgb(255, 110, 90))
+                        } else if ui_state.translate_in_flight.is_some() {
+                            ("…", Color32::from_rgb(255, 200, 80))
+                        } else if ui_state.translate_enabled {
+                            ("T", SPOTIFY_GREEN)
+                        } else {
+                            ("T", white(220.0))
+                        };
+                        let tip = if let Some(err) = &ui_state.translate_error {
+                            format!("{err}\nClic para reintentar. Clic derecho: cambiar la clave.")
+                        } else if ui_state.translate_in_flight.is_some() {
+                            "Traduciendo con Groq…".to_string()
+                        } else if ui_state.translate_enabled {
+                            "Traducción IA (Groq) activa: clic para ver el original. \
+                             Clic derecho: cambiar la clave."
+                                .to_string()
+                        } else {
+                            "Traducir la letra con Groq. Clic derecho: cambiar la clave."
+                                .to_string()
+                        };
+                        let resp = header_text_button_colored(
+                            ui,
+                            rect,
+                            Id::unique("mini-translate"),
+                            glyph,
+                            color,
+                            chrome,
+                        )
+                        .on_hover_text(tip);
+                        if resp.secondary_clicked() {
+                            if ui_state.show_key_input {
+                                ui_state.show_key_input = false;
+                            } else {
+                                ui_state.open_key_prompt();
+                            }
+                        }
+                        if resp.clicked() {
+                            ui_state.click_translate();
+                        }
+                    }
+                    HeaderButton::Language => {
+                        let label = ui_state.translate_lang.to_ascii_uppercase();
+                        let resp = header_text_button_colored(
+                            ui,
+                            rect,
+                            Id::unique("mini-translate-lang"),
+                            &label,
+                            white(220.0),
+                            chrome,
+                        )
+                        .on_hover_text("Idioma de la traducción");
+                        // A menu left open would float over the lyrics once the
+                        // controls fade out, so it closes with them.
+                        if !live {
+                            egui::Popup::close_id(v_ctx, egui::Popup::default_response_id(&resp));
+                        }
+                        let mut picked = None;
+                        egui::Popup::menu(&resp).show(|ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height((win_h - HEADER_H - 8.0).max(60.0))
+                                .show(ui, |ui| {
+                                    for &(code, name) in TRANSLATE_LANGS {
+                                        let selected = code == ui_state.translate_lang;
+                                        let text = format!("{}  {name}", code.to_ascii_uppercase());
+                                        if ui.selectable_label(selected, text).clicked() {
+                                            picked = Some(code);
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some(code) = picked {
+                            ui_state.set_translate_lang(code);
+                        }
+                    }
                 }
-            }
-
-            if header_text_button(ui, dec_rect, Id::new("mini-font-dec"), "−", chrome)
-                .on_hover_text("Reducir tamaño de letra")
-                .clicked()
-            {
-                ui_state.font_scale =
-                    (ui_state.font_scale - FONT_SCALE_STEP).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
-            }
-            if header_text_button(ui, inc_rect, Id::new("mini-font-inc"), "+", chrome)
-                .on_hover_text("Aumentar tamaño de letra")
-                .clicked()
-            {
-                ui_state.font_scale =
-                    (ui_state.font_scale + FONT_SCALE_STEP).clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
-            }
-
-            let pinned = ui_state.always_on_top;
-            let (pin_color, pin_rot) = if pinned {
-                (SPOTIFY_GREEN, 0.0)
-            } else {
-                (white(0.75 * 255.0), 45.0_f32.to_radians())
-            };
-            let pin_resp = icon_button(
-                ui,
-                pin_rect,
-                Id::new("mini-pin"),
-                Icon::Pin,
-                pin_color,
-                pin_rot,
-                true,
-                chrome,
-            )
-            .on_hover_text(if pinned {
-                "Fijada siempre encima (clic para soltar)"
-            } else {
-                "Fijar siempre encima"
-            });
-            if pin_resp.clicked() {
-                *toggle_pin = true;
-            }
-            if icon_button(
-                ui,
-                collapse_rect,
-                Id::new("mini-collapse"),
-                Icon::Collapse,
-                white(230.0),
-                0.0,
-                true,
-                chrome,
-            )
-            .on_hover_text("Volver a la muesca fija arriba")
-            .clicked()
-            {
-                *toggle_free_mode = true;
             }
         }
     }
@@ -1643,30 +2233,19 @@ fn draw_mini_player(
             vec2(edit_w, 22.0),
             egui::TextEdit::singleline(&mut ui_state.key_draft)
                 .password(true)
-                .hint_text("Pega GROQ_API_KEY (gsk_...)"),
+                .hint_text("Pega tu GROQ_API_KEY (gsk_...)"),
         );
-        let enter_pressed =
-            edit_resp.lost_focus() && p_ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (p_ui.button("OK").clicked() || enter_pressed)
-            && !ui_state.key_draft.trim().is_empty()
-        {
-            let key_to_save = ui_state.key_draft.trim().to_string();
-            let path = ui_state.groq_key_file.clone();
-            std::thread::spawn(move || {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, key_to_save);
-            });
-            ui_state.show_key_input = false;
-            ui_state.translate_enabled = true;
-            ui_state.translate_error = None;
-            ui_state.translated_uri = None;
-            ui_state.translate_in_flight = None;
-            ui_state.cached_max_chars = 0;
+        // The prompt opens ready to paste into.
+        if std::mem::take(&mut ui_state.key_prompt_focus) {
+            edit_resp.request_focus();
         }
-        if p_ui.button("✕").clicked() {
+        let enter_pressed = edit_resp.lost_focus() && p_ui.input(|i| i.key_pressed(Key::Enter));
+        if p_ui.button("OK").clicked() || enter_pressed {
+            ui_state.save_key_draft();
+        }
+        if p_ui.button("✕").on_hover_text("Cancelar (Esc)").clicked() {
             ui_state.show_key_input = false;
+            ui_state.key_draft.clear();
         }
     }
 
@@ -1675,55 +2254,14 @@ fn draw_mini_player(
     let duration_ms = now_playing.map(|n| n.duration_ms).unwrap_or(0);
     let is_playing = now_playing.is_some_and(|n| n.playing);
     let can_control = now_playing.is_some_and(|n| n.can_control);
-    let progress = if duration_ms > 0 {
-        (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
 
+    // `.bar { padding: 0 12px 3px }`
+    let bar_inner = Rect::from_min_max(
+        pos2(bar_rect.min.x + 12.0, bar_rect.min.y),
+        pos2(bar_rect.max.x - 12.0, bar_rect.max.y - 3.0),
+    );
+    let cy = bar_inner.center().y;
     if show_chrome {
-        // `.bar { padding: 0 12px 3px }`
-        let bar_inner = Rect::from_min_max(
-            pos2(bar_rect.min.x + 12.0, bar_rect.min.y),
-            pos2(bar_rect.max.x - 12.0, bar_rect.max.y - 3.0),
-        );
-        let cy = bar_inner.center().y;
-        if show_times {
-            // `.t { font-size: 11px; opacity: .7 }`
-            let time_color = white(0.78 * 255.0).gamma_multiply(chrome);
-            let shadow_color = Color32::BLACK.gamma_multiply(0.80 * chrome);
-            let cur_str = format_ms(position_ms);
-            let dur_str = format_ms(duration_ms);
-            ui.painter().text(
-                pos2(bar_inner.min.x, cy + 1.0),
-                egui::Align2::LEFT_CENTER,
-                &cur_str,
-                FontId::proportional(11.0),
-                shadow_color,
-            );
-            ui.painter().text(
-                pos2(bar_inner.min.x, cy),
-                egui::Align2::LEFT_CENTER,
-                cur_str,
-                FontId::proportional(11.0),
-                time_color,
-            );
-            ui.painter().text(
-                pos2(bar_inner.max.x, cy + 1.0),
-                egui::Align2::RIGHT_CENTER,
-                &dur_str,
-                FontId::proportional(11.0),
-                shadow_color,
-            );
-            ui.painter().text(
-                pos2(bar_inner.max.x, cy),
-                egui::Align2::RIGHT_CENTER,
-                dur_str,
-                FontId::proportional(11.0),
-                time_color,
-            );
-        }
-
         // `.ctrl { gap: 6px }` → prev(30) · play(34) · next(30), centred.
         let cx = bar_inner.center().x;
         let side = PLAY_BTN * 0.5 + CTRL_GAP + ICON_BTN * 0.5;
@@ -1731,7 +2269,7 @@ fn draw_mini_player(
         if icon_button(
             ui,
             rect_at(cx - side, ICON_BTN),
-            Id::new("mini-prev"),
+            Id::unique("mini-prev"),
             Icon::Prev,
             Color32::WHITE,
             0.0,
@@ -1745,7 +2283,7 @@ fn draw_mini_player(
         if play_button(
             ui,
             rect_at(cx, PLAY_BTN),
-            Id::new("mini-play"),
+            Id::unique("mini-play"),
             is_playing,
             can_control,
             chrome,
@@ -1757,7 +2295,7 @@ fn draw_mini_player(
         if icon_button(
             ui,
             rect_at(cx + side, ICON_BTN),
-            Id::new("mini-next"),
+            Id::unique("mini-next"),
             Icon::Next,
             Color32::WHITE,
             0.0,
@@ -1776,9 +2314,81 @@ fn draw_mini_player(
         pos2(win_rect.min.x, win_rect.max.y - SEEK_HIT_H),
         pos2(win_rect.max.x - 14.0, win_rect.max.y), // keep the resize grip reachable
     );
-    let seek_resp = ui.interact(seek_hit, Id::new("mini-seek-bar"), Sense::click_and_drag());
+    let seek_resp = ui.interact(
+        seek_hit,
+        Id::unique("mini-seek-bar"),
+        Sense::click_and_drag(),
+    );
     ui_state.seek_dragging = seek_resp.dragged();
-    let active_seek = live && (seek_resp.hovered() || seek_resp.dragged());
+    let seek_frac = |p: Pos2| ((p.x - win_rect.min.x) / win_w.max(1.0)).clamp(0.0, 1.0);
+    if live && can_control && duration_ms > 0 {
+        // While the button is held the bar and the time follow the pointer;
+        // the song moves once, when it is let go.
+        if (seek_resp.is_pointer_button_down_on() || seek_resp.dragged())
+            && let Some(pointer) = seek_resp.interact_pointer_pos()
+        {
+            ui_state.seek_preview = Some(seek_frac(pointer));
+        }
+        if seek_resp.clicked() || seek_resp.drag_stopped() {
+            let frac = seek_resp
+                .interact_pointer_pos()
+                .map(seek_frac)
+                .or(ui_state.seek_preview);
+            if let Some(frac) = frac {
+                emitted_actions.push(Action::Seek((duration_ms as f32 * frac).round() as u32));
+            }
+            ui_state.seek_preview = None;
+        }
+    } else {
+        ui_state.seek_preview = None;
+    }
+    let shown_position_ms = ui_state.seek_preview.map_or(position_ms, |frac| {
+        (duration_ms as f32 * frac).round() as u32
+    });
+    let progress = if duration_ms > 0 {
+        (shown_position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let active_seek =
+        live && (seek_resp.hovered() || seek_resp.dragged() || ui_state.seek_preview.is_some());
+
+    if show_chrome && show_times {
+        // `.t { font-size: 11px; opacity: .7 }`
+        let time_color = white(0.78 * 255.0).gamma_multiply(chrome);
+        let shadow_color = Color32::BLACK.gamma_multiply(0.80 * chrome);
+        let cur_str = format_ms(shown_position_ms);
+        let dur_str = format_ms(duration_ms);
+        ui.painter().text(
+            pos2(bar_inner.min.x, cy + 1.0),
+            egui::Align2::LEFT_CENTER,
+            &cur_str,
+            FontId::proportional(11.0),
+            shadow_color,
+        );
+        ui.painter().text(
+            pos2(bar_inner.min.x, cy),
+            egui::Align2::LEFT_CENTER,
+            cur_str,
+            FontId::proportional(11.0),
+            time_color,
+        );
+        ui.painter().text(
+            pos2(bar_inner.max.x, cy + 1.0),
+            egui::Align2::RIGHT_CENTER,
+            &dur_str,
+            FontId::proportional(11.0),
+            shadow_color,
+        );
+        ui.painter().text(
+            pos2(bar_inner.max.x, cy),
+            egui::Align2::RIGHT_CENTER,
+            dur_str,
+            FontId::proportional(11.0),
+            time_color,
+        );
+    }
+
     if show_chrome {
         let track = Rect::from_min_max(
             pos2(win_rect.min.x, win_rect.max.y - SEEK_TRACK_H),
@@ -1822,15 +2432,6 @@ fn draw_mini_player(
             );
         }
     }
-    if live
-        && can_control
-        && duration_ms > 0
-        && (seek_resp.clicked() || seek_resp.dragged())
-        && let Some(pointer) = seek_resp.interact_pointer_pos()
-    {
-        let frac = ((pointer.x - win_rect.min.x) / win_w.max(1.0)).clamp(0.0, 1.0);
-        emitted_actions.push(Action::Seek((duration_ms as f32 * frac).round() as u32));
-    }
 
     // Bottom-right resize grip (needed because the window is frameless). It stays
     // active even while hidden, so resizing always works; it is only painted
@@ -1839,7 +2440,7 @@ fn draw_mini_player(
         pos2(win_rect.max.x - 14.0, win_rect.max.y - 14.0),
         vec2(14.0, 14.0),
     );
-    let grip_resp = ui.interact(grip_rect, Id::new("mini-resize-grip"), Sense::drag());
+    let grip_resp = ui.interact(grip_rect, Id::unique("mini-resize-grip"), Sense::drag());
     if grip_resp.hovered() || grip_resp.dragged() {
         v_ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
     }
@@ -1873,9 +2474,13 @@ fn draw_mini_player(
     animating
 }
 
+/// `layout_h` is the stage height the words are sized and broken for (see
+/// `draw_mini_player`); `stage_rect` is where they are drawn and clipped.
+#[allow(clippy::too_many_arguments)]
 fn draw_lyrics_stage(
     ui: &mut egui::Ui,
     stage_rect: Rect,
+    layout_h: f32,
     now: Instant,
     now_playing: Option<&NowPlaying>,
     lyrics: &Loadable<Option<Lyrics>>,
@@ -1884,8 +2489,8 @@ fn draw_lyrics_stage(
 ) -> bool {
     let stage_w = stage_rect.width();
     let stage_h = stage_rect.height();
-    let cur_max = max_chars(stage_w, stage_h, ui_state.font_scale);
-    let cur_uri = now_playing.map(|n| n.uri.clone());
+    let cur_max = max_chars(stage_w, layout_h, ui_state.font_scale);
+    let cur_uri = now_playing.map(|n| n.uri.as_str());
 
     let (synced, raw_lines): (bool, &[Line]) = match lyrics {
         Loadable::Loaded(Some(l)) if !now_playing.is_some_and(|n| n.is_episode) => {
@@ -1894,111 +2499,48 @@ fn draw_lyrics_stage(
         _ => (false, &[]),
     };
 
-    // Poll background Groq translation result (if any).
-    let mut translation_arrived = false;
-    if let Ok(mut slot) = ui_state.translate_rx.try_lock()
-        && let Some((done_uri, res)) = slot.take()
-    {
-        if ui_state.translate_in_flight.as_deref() == Some(done_uri.as_str()) {
-            ui_state.translate_in_flight = None;
-        }
-        if cur_uri.as_deref() == Some(done_uri.as_str()) {
-            match res {
-                Ok(lines) => {
-                    ui_state.translated_uri = Some(done_uri);
-                    ui_state.translated_lines = Some(lines);
-                    ui_state.translate_error = None;
-                    translation_arrived = true;
-                }
-                Err(err) => {
-                    ui_state.translate_error = Some(err);
-                }
-            }
-        }
-    }
-
-    // Trigger background translation (disk cache first, then Groq) once per track+lang.
-    if ui_state.translate_enabled
-        && !raw_lines.is_empty()
-        && let Some(uri) = cur_uri.as_ref()
-        && ui_state.translated_uri.as_ref() != Some(uri)
-        && ui_state.translate_in_flight.as_ref() != Some(uri)
-        && ui_state.translate_error.is_none()
-    {
-        let target_lang = ui_state.translate_lang.clone();
-        let cache_path =
-            translation_cache_path(&ui_state.lyrics_cache_dir, uri, &target_lang);
-        let key_file = ui_state.groq_key_file.clone();
-        let draft_key = ui_state.key_draft.trim().to_string();
-        let source_lines: Vec<String> = raw_lines.iter().map(|l| l.text.clone()).collect();
-        let uri_clone = uri.clone();
-        let rx = Arc::clone(&ui_state.translate_rx);
-        let ctx_wake = ui.ctx().clone();
-        ui_state.translate_in_flight = Some(uri.clone());
-        std::thread::spawn(move || {
-            let api_key = resolve_groq_api_key(&key_file).or_else(|| {
-                (!draft_key.is_empty()).then_some(draft_key)
-            });
-            let res = if let Some(cached) = load_cached_translation(&cache_path, source_lines.len())
-            {
-                Ok(cached)
-            } else if let Some(key) = api_key {
-                let tr = translate_lines_groq(&key, &source_lines, &target_lang);
-                if let Ok(ref lines) = tr {
-                    save_cached_translation(&cache_path, lines);
-                }
-                tr
-            } else {
-                Err("Falta GROQ_API_KEY (clic en T para pegarla)".to_string())
-            };
-            if let Ok(mut slot) = rx.lock() {
-                *slot = Some((uri_clone, res));
-            }
-            ctx_wake.request_repaint();
-        });
-    }
-
-    let needs_rebuild = translation_arrived
-        || ui_state.cached_uri != cur_uri
+    let needs_rebuild = std::mem::take(&mut ui_state.chunks_dirty)
+        || ui_state.cached_uri.as_deref() != cur_uri
         || ui_state.cached_max_chars != cur_max
         || ui_state.cached_synced != synced
-        || (ui_state.chunks.is_empty() && !raw_lines.is_empty());
+        || ui_state.cached_lines_len != raw_lines.len();
 
     let mut snap = false;
     if needs_rebuild {
-        let owned_lines: Option<Vec<Line>> = if ui_state.translate_enabled
-            && cur_uri.is_some()
-            && ui_state.translated_uri == cur_uri
-            && let Some(tr) = &ui_state.translated_lines
-            && tr.len() == raw_lines.len()
-        {
-            Some(
+        let owned_lines: Option<Vec<Line>> = ui_state
+            .translated_lines_for(cur_uri, raw_lines.len())
+            .map(|translated| {
                 raw_lines
                     .iter()
-                    .zip(tr.iter())
+                    .zip(translated)
                     .map(|(orig, translated)| Line {
                         at_ms: orig.at_ms,
-                        text: translated.clone(),
+                        // A line the model left empty keeps its words.
+                        text: if translated.trim().is_empty() {
+                            orig.text.clone()
+                        } else {
+                            translated.clone()
+                        },
                     })
-                    .collect(),
-            )
-        } else {
-            None
-        };
+                    .collect()
+            });
         let active_lines = owned_lines.as_deref().unwrap_or(raw_lines);
-        ui_state.cached_uri = cur_uri;
+        ui_state.cached_uri = cur_uri.map(str::to_string);
         ui_state.cached_max_chars = cur_max;
         ui_state.cached_synced = synced;
+        ui_state.cached_lines_len = raw_lines.len();
         ui_state.chunks = build_chunks(active_lines, cur_max);
         ui_state.slots_key = None;
         ui_state.last_active_idx = -2;
         snap = true;
     }
     // Resizing the window must follow the pointer, not ease towards it.
-    if (ui_state.last_stage_h - stage_h).abs() > 1.0
+    // The controls fading in and out move the stage too, but not its
+    // layout height, so they never cut a transition short.
+    if (ui_state.last_stage_h - layout_h).abs() > 1.0
         || (ui_state.last_stage_w - stage_w).abs() > 1.0
     {
-        ui_state.last_stage_h = stage_h;
+        ui_state.last_stage_h = layout_h;
         ui_state.last_stage_w = stage_w;
         snap = true;
     }
@@ -2043,7 +2585,7 @@ fn draw_lyrics_stage(
     }
 
     // `.ln` geometry. `.reel { padding: 0 5cqw }`
-    let font_size = lyric_font_size(stage_w, stage_h, ui_state.font_scale);
+    let font_size = lyric_font_size(stage_w, layout_h, ui_state.font_scale);
     let pad_x = (stage_w * 0.05).max(8.0);
     let wrap_w = (stage_w - pad_x * 2.0).max(40.0);
     let line_pad = font_size * LINE_PAD_EM;
@@ -2076,7 +2618,7 @@ fn draw_lyrics_stage(
     // is ever drawn (see the loop bounds in pass 2 below), and whatever room is
     // left underneath is exactly what decides, frame by frame, whether the next
     // line(s) fit — instead of shrinking the active line's font to make them fit.
-    let top_anchor = (stage_h * 0.04).max(8.0);
+    let top_anchor = (layout_h * 0.04).max(8.0);
     let target_y = if active_idx >= 0 && (active_idx as usize) < n {
         let (top_y, _line_h) = ui_state.slots[active_idx as usize];
         top_anchor - top_y
@@ -2125,7 +2667,11 @@ fn draw_lyrics_stage(
         let y = stage_rect.min.y + scroll_y + offset_y;
         let is_active = i as isize == active_idx;
 
-        let mut target_alpha = if is_active { ALPHA_ACTIVE } else { ALPHA_FUTURE };
+        let mut target_alpha = if is_active {
+            ALPHA_ACTIVE
+        } else {
+            ALPHA_FUTURE
+        };
         let target_scale = if is_active { 1.0 } else { INACTIVE_SCALE };
 
         let visible = !(y + slot_h < stage_rect.min.y - 20.0 || y > stage_rect.max.y + 20.0);
@@ -2137,8 +2683,11 @@ fn draw_lyrics_stage(
 
         if can_seek {
             let line_rect = Rect::from_min_size(pos2(stage_rect.min.x, y), vec2(stage_w, slot_h));
-            let resp =
-                stage_ui.interact(line_rect, Id::new(("mini-lyric-line", i)), Sense::click());
+            let resp = stage_ui.interact(
+                line_rect,
+                Id::unique(("mini-lyric-line", i)),
+                Sense::click(),
+            );
             if resp.hovered() {
                 stage_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 // `.ln:hover { opacity: .6 }` — only for the upcoming line(s).
@@ -2185,7 +2734,13 @@ fn draw_lyrics_stage(
         // the opacity of the line (sampled at its top, middle and bottom).
         let (edge_top, edge_bottom) = (stage_rect.min.y, stage_rect.max.y);
         let mask = (edge_mask(text_y, edge_top, edge_bottom, fade_top, fade_bottom)
-            + edge_mask(text_y + gh * 0.5, edge_top, edge_bottom, fade_top, fade_bottom)
+            + edge_mask(
+                text_y + gh * 0.5,
+                edge_top,
+                edge_bottom,
+                fade_top,
+                fade_bottom,
+            )
             + edge_mask(text_y + gh, edge_top, edge_bottom, fade_top, fade_bottom))
             / 3.0;
         if mask <= 0.001 {
@@ -2296,11 +2851,7 @@ fn default_true() -> bool {
 }
 
 fn fetch_groq_chat_models(client: &reqwest::blocking::Client, api_key: &str) -> Vec<String> {
-    let Ok(resp) = client
-        .get(GROQ_MODELS_ENDPOINT)
-        .bearer_auth(api_key)
-        .send()
-    else {
+    let Ok(resp) = client.get(GROQ_MODELS_ENDPOINT).bearer_auth(api_key).send() else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -2355,7 +2906,7 @@ pub fn translate_lines_groq(
     let mut result = vec![String::new(); lines.len()];
     for batch in non_empty.chunks(25) {
         let translated = translate_batch_groq(&client, api_key, batch, target_lang)?;
-        for ((orig_idx, _), text) in batch.iter().zip(translated.into_iter()) {
+        for ((orig_idx, _), text) in batch.iter().zip(translated) {
             result[*orig_idx] = text;
         }
     }
@@ -2418,7 +2969,10 @@ fn translate_batch_groq(
         }
         if status.as_u16() == 404 {
             let body = resp.text().unwrap_or_default();
-            last_err = format!("404 ({model}): {}", body.chars().take(120).collect::<String>());
+            last_err = format!(
+                "404 ({model}): {}",
+                body.chars().take(120).collect::<String>()
+            );
             if !fetched_live && idx >= candidates.len() {
                 fetched_live = true;
                 for live_id in fetch_groq_chat_models(client, api_key) {
@@ -2502,12 +3056,15 @@ fn translation_cache_path(
 ) -> std::path::PathBuf {
     let safe_uri: String = uri
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let safe_lang: String = lang
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
+    let safe_lang: String = lang.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     lyrics_cache_dir
         .join("translations")
         .join(format!("{safe_uri}_{safe_lang}.json"))
@@ -2519,22 +3076,14 @@ fn load_cached_translation(path: &std::path::Path, expected_len: usize) -> Optio
     (lines.len() == expected_len).then_some(lines)
 }
 
+/// Called from the translation worker, never the UI thread. The write is
+/// atomic, so a crash mid-write never leaves a half file to be read back.
 fn save_cached_translation(path: &std::path::Path, lines: &[String]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Ok(json) = serde_json::to_string(lines)
+        && let Err(err) = fastframe_file::write(path, json)
+    {
+        log::warn!("couldn't cache a lyrics translation: {err}");
     }
-    if let Ok(json) = serde_json::to_string(lines) {
-        let _ = std::fs::write(path, json);
-    }
-}
-
-fn notch_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add_sized(
-        vec2(36.0, 26.0),
-        egui::Button::new(RichText::new(label).size(14.0).color(Color32::WHITE))
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 18))
-            .corner_radius(8.0),
-    )
 }
 
 #[cfg(test)]
@@ -2607,7 +3156,7 @@ mod tests {
             instrumental: false,
         }));
 
-        let (primary, upcoming) = resolve_display_text(Some(&now), &lyrics);
+        let (primary, upcoming) = resolve_display_text(Some(&now), &lyrics, None);
         assert_eq!(primary, "Second active line");
         assert_eq!(upcoming.as_deref(), Some("Third upcoming line"));
     }
@@ -2775,8 +3324,21 @@ mod tests {
         np: &NowPlaying,
         lyrics: &Loadable<Option<Lyrics>>,
     ) -> (bool, usize, Vec<Action>) {
+        run_mini_sized(ctx, st, now, events, np, lyrics, WIN)
+    }
+
+    /// [`run_mini`] in a window `size` large.
+    fn run_mini_sized(
+        ctx: &egui::Context,
+        st: &mut NotchUiState,
+        now: Instant,
+        events: Vec<egui::Event>,
+        np: &NowPlaying,
+        lyrics: &Loadable<Option<Lyrics>>,
+        size: Vec2,
+    ) -> (bool, usize, Vec<Action>) {
         let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WIN)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
@@ -2986,7 +3548,264 @@ mod tests {
             1.0
         );
         assert_eq!(edge_mask(200.0, top, bottom, FADE_TOP, FADE_BOTTOM), 1.0);
-        let half_bottom = edge_mask(bottom - FADE_BOTTOM * 0.5, top, bottom, FADE_TOP, FADE_BOTTOM);
+        let half_bottom = edge_mask(
+            bottom - FADE_BOTTOM * 0.5,
+            top,
+            bottom,
+            FADE_TOP,
+            FADE_BOTTOM,
+        );
         assert!((half_bottom - 0.5).abs() < 1e-3);
+    }
+
+    fn seeks_in(actions: Vec<Action>) -> Vec<u32> {
+        actions
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Seek(position) => Some(position),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resolve_display_text_shows_the_translation_when_given() {
+        let now = sample_now_playing(12_500);
+        let lyrics = Loadable::Loaded(Some(Lyrics {
+            lines: vec![
+                Line {
+                    at_ms: Some(5_000),
+                    text: "First line".into(),
+                },
+                Line {
+                    at_ms: Some(12_000),
+                    text: "Second line".into(),
+                },
+                Line {
+                    at_ms: Some(18_000),
+                    text: "Third line".into(),
+                },
+            ],
+            synced: true,
+            instrumental: false,
+        }));
+        let translated = vec!["Primera".to_string(), "Segunda".to_string(), String::new()];
+        let (primary, upcoming) = resolve_display_text(Some(&now), &lyrics, Some(&translated));
+        assert_eq!(primary, "Segunda");
+        // A line the translation left empty keeps its own words.
+        assert_eq!(upcoming.as_deref(), Some("Third line"));
+
+        // A translation that no longer lines up with the lyrics is ignored.
+        let short = vec!["Primera".to_string()];
+        let (primary, _) = resolve_display_text(Some(&now), &lyrics, Some(&short));
+        assert_eq!(primary, "Second line");
+    }
+
+    #[test]
+    fn dragging_the_progress_bar_seeks_once_on_release() {
+        let ctx = egui::Context::default();
+        let mut st = NotchUiState::default();
+        let np = sample_now_playing(30_000);
+        let lyrics = sample_lyrics();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let y = WIN.y - 2.0;
+        let button = |x: f32, pressed: bool| egui::Event::PointerButton {
+            pos: pos2(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Show the controls first: hidden ones ignore the pointer.
+        run_mini(&ctx, &mut st, ms(0), vec![moved(40.0, y)], &np, &lyrics);
+        run_mini(&ctx, &mut st, ms(500), vec![moved(40.0, y)], &np, &lyrics);
+
+        let drag = [
+            vec![button(40.0, true)],
+            vec![moved(80.0, y)],
+            vec![moved(120.0, y)],
+            vec![moved(160.0, y)],
+            vec![moved(180.0, y)],
+        ];
+        let mut frame = 520;
+        let mut seeks = Vec::new();
+        for events in drag {
+            let (_, _, actions) = run_mini(&ctx, &mut st, ms(frame), events, &np, &lyrics);
+            seeks.extend(seeks_in(actions));
+            frame += 16;
+        }
+        assert!(seeks.is_empty(), "no seek while dragging: {seeks:?}");
+        assert!(
+            st.seek_preview.is_some_and(|f| (f - 0.5).abs() < 0.01),
+            "the bar follows the pointer: {:?}",
+            st.seek_preview
+        );
+
+        let (_, _, actions) = run_mini(
+            &ctx,
+            &mut st,
+            ms(frame),
+            vec![button(180.0, false)],
+            &np,
+            &lyrics,
+        );
+        assert_eq!(
+            seeks_in(actions),
+            vec![90_000],
+            "one seek, where it was let go"
+        );
+        assert!(st.seek_preview.is_none());
+    }
+
+    #[test]
+    fn hovering_never_resizes_the_lyrics() {
+        // Tall enough for a header, short enough that its height sets the font.
+        let size = vec2(360.0, 200.0);
+        let ctx = egui::Context::default();
+        let mut st = NotchUiState::default();
+        let np = sample_now_playing(30_000);
+        let lyrics = sample_lyrics();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+
+        run_mini_sized(&ctx, &mut st, ms(0), vec![], &np, &lyrics, size);
+        let idle_layout = st.slots_key;
+        assert!(idle_layout.is_some());
+        run_mini_sized(
+            &ctx,
+            &mut st,
+            ms(16),
+            vec![moved(180.0, 100.0)],
+            &np,
+            &lyrics,
+            size,
+        );
+        for t in [60, 120, 200, 400] {
+            run_mini_sized(&ctx, &mut st, ms(t), vec![], &np, &lyrics, size);
+            assert_eq!(st.slots_key, idle_layout, "laid out again at {t} ms");
+        }
+        assert!((st.chrome.value(ms(400)) - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn narrow_windows_keep_close_and_dock_and_never_split_the_font_pair() {
+        for w in (100..=1200).step_by(2) {
+            let w = w as f32;
+            let buttons = header_buttons(w);
+            assert_eq!(
+                &buttons[..2],
+                &[HeaderButton::Close, HeaderButton::Collapse]
+            );
+            assert_eq!(
+                buttons.contains(&HeaderButton::FontUp),
+                buttons.contains(&HeaderButton::FontDown),
+                "width {w}: {buttons:?}"
+            );
+            if buttons.len() > 2 {
+                let left = w - 4.0 - buttons.len() as f32 * HEADER_BTN_STEP;
+                assert!(left >= HEADER_TITLE_MIN_W, "width {w}: title squeezed");
+            }
+        }
+        assert_eq!(
+            header_buttons(MINI_DEFAULT_SIZE.x).len(),
+            HEADER_BUTTONS.len()
+        );
+    }
+
+    #[test]
+    fn next_repaint_waits_for_the_next_line_while_playing() {
+        let mut st = NotchUiState::default();
+        let lyrics = sample_lyrics(); // a line every 4 s
+        let now = Instant::now();
+        let np = sample_now_playing(31_500);
+
+        // Pinned and collapsed: nothing moves until the next line, at 32 s.
+        assert_eq!(
+            next_repaint(&st, Some(&np), &lyrics, false, now),
+            Some(Duration::from_millis(500))
+        );
+        // A line far off still gets the once-a-second frame.
+        let early = sample_now_playing(28_100);
+        assert_eq!(
+            next_repaint(&st, Some(&early), &lyrics, false, now),
+            Some(PLAYING_REPAINT_CEILING)
+        );
+        // Expanded, the progress bar shows.
+        st.expanded = true;
+        assert_eq!(
+            next_repaint(&st, Some(&early), &lyrics, false, now),
+            Some(PROGRESS_REPAINT_INTERVAL)
+        );
+        st.expanded = false;
+
+        let paused = NowPlaying {
+            playing: false,
+            ..sample_now_playing(31_500)
+        };
+        assert_eq!(next_repaint(&st, Some(&paused), &lyrics, false, now), None);
+        assert_eq!(
+            next_repaint(&st, Some(&paused), &lyrics, true, now),
+            Some(ANIM_REPAINT_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn a_late_translation_in_another_language_is_dropped() {
+        let ctx = egui::Context::default();
+        let mut st = NotchUiState {
+            translate_lang: "en".into(),
+            translate_in_flight: Some(("spotify:track:test".into(), "en".into())),
+            ..NotchUiState::default()
+        };
+        let np = sample_now_playing(0);
+        let lyrics = Loadable::Loaded(Some(Lyrics {
+            lines: vec![Line {
+                at_ms: Some(0),
+                text: "Hola".into(),
+            }],
+            synced: true,
+            instrumental: false,
+        }));
+        {
+            let mut done = st.translate_rx.lock().unwrap();
+            done.push(TranslationDone {
+                uri: "spotify:track:test".into(),
+                lang: "en".into(),
+                result: Ok(vec!["Hello".into()]),
+            });
+            done.push(TranslationDone {
+                uri: "spotify:track:test".into(),
+                lang: "es".into(),
+                result: Ok(vec!["Hola".into()]),
+            });
+        }
+        // Translation is off, so nothing new starts: only what finished is read.
+        update_translation(&ctx, &mut st, Some(&np), &lyrics);
+        assert_eq!(
+            st.translated_lines.as_deref(),
+            Some(&["Hello".to_string()][..])
+        );
+        assert!(st.translate_in_flight.is_none());
+        assert!(st.chunks_dirty, "the new words must be laid out");
+    }
+
+    #[test]
+    fn the_translate_button_retries_a_failed_song() {
+        let mut st = NotchUiState {
+            groq_key: Some("test-key".into()),
+            translate_enabled: true,
+            translate_error: Some("Groq rate-limit (429)".into()),
+            translate_failed_uri: Some("spotify:track:test".into()),
+            ..NotchUiState::default()
+        };
+        st.click_translate();
+        assert!(st.translate_enabled);
+        assert!(st.translate_error.is_none());
+        assert!(st.translate_failed_uri.is_none());
+        assert!(!st.show_key_input, "a known key needs no prompt");
+        // With nothing failed the button turns translation off.
+        st.click_translate();
+        assert!(!st.translate_enabled);
     }
 }
