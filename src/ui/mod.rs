@@ -41,6 +41,12 @@ use crate::theme::{self, Icon};
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
+    if app.window_parked {
+        // Hidden in the tray: the floating lyrics are all there is to see,
+        // so the window behind them is not drawn.
+        notch::show(app, ctx);
+        return;
+    }
     keys::handle(app, ctx);
     for path in winamp::dropped_skins(ctx) {
         app.actions.push(Action::InstallSkin(path));

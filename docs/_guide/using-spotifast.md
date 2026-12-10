@@ -583,6 +583,11 @@ window or switching to the Winamp window creates its controls again. Media
 keys and the system's now-playing controls continue working while the window
 is closed.
 
+With the floating lyrics open (**Ctrl+Shift+L**), closing to the tray hides
+the window instead of removing it, so the lyrics stay on screen. The tray icon
+brings the window back, and closing the floating lyrics finishes going to the
+tray. Wayland cannot hide a window, so there the lyrics close with it.
+
 For the Winamp mini player, turn off **Show in taskbar** under
 **Settings > Mini player**, or **Show in taskbar** in its options menu.
 The choice survives restarts. The mini player stays visible; the tray icon,

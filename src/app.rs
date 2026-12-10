@@ -507,6 +507,9 @@ pub struct App {
     #[cfg(target_os = "macos")]
     dock_icon_shown: Option<bool>,
     pub window_hidden: bool,
+    /// The main window is hidden rather than closed: the floating lyrics
+    /// live in it and stay on screen while Spotifast sits in the tray.
+    pub window_parked: bool,
     /// The window should close but the process should stay in the tray.
     pub hide_intent: bool,
     /// The outer loop should recreate the hidden window.
@@ -1365,6 +1368,7 @@ impl App {
             #[cfg(target_os = "macos")]
             dock_icon_shown: None,
             window_hidden: false,
+            window_parked: false,
             hide_intent: false,
             wants_show: false,
             switch_intent: false,
@@ -1702,6 +1706,7 @@ impl App {
             crate::hyprland::keep_borders();
         }
         self.window_hidden = false;
+        self.window_parked = false;
         self.hide_intent = false;
         self.wants_show = false;
         self.switch_intent = false;
@@ -1773,6 +1778,7 @@ impl App {
     pub fn window_gone(&mut self) {
         self.forget_skin_textures();
         self.window_hidden = true;
+        self.window_parked = false;
         self.hide_intent = false;
         self.wants_show = false;
         // Showing it again is coming back to it.
@@ -1786,6 +1792,72 @@ impl App {
             .as_ref()
             .is_some_and(fastframe_tray::Tray::is_shown)
             && self.settings.keep_playing_in_background
+    }
+
+    /// Whether the tray shows Spotifast's item, so hiding the window leaves
+    /// a way back to it.
+    fn tray_shown(&self) -> bool {
+        self.tray
+            .as_ref()
+            .is_some_and(fastframe_tray::Tray::is_shown)
+    }
+
+    /// Whether going to the tray hides the main window instead of closing
+    /// it: the floating lyrics are drawn by it and would close with it.
+    /// Not on Wayland, which lets no app hide its own window (the backend
+    /// that also lacks window levels), nor in the mini player, which shows
+    /// no floating lyrics.
+    fn lyrics_outlive_window(&self) -> bool {
+        self.show_lyrics_notch && self.window_level_supported && !self.settings.winamp_window
+    }
+
+    /// Whether the user can see the main window: it exists and is not
+    /// hidden in the tray behind the floating lyrics.
+    fn window_out_of_sight(&self) -> bool {
+        self.window_hidden || self.window_parked
+    }
+
+    /// Hides the main window and keeps it running for the floating lyrics.
+    fn park_window(&mut self, ctx: &egui::Context) {
+        self.window_parked = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Shows the parked main window again, in front.
+    fn unpark_window(&mut self, ctx: &egui::Context) {
+        self.window_parked = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Sends the window to the tray: hidden while the floating lyrics need
+    /// it, closed otherwise. Nothing without a tray item to come back from.
+    fn hide_window(&mut self, ctx: &egui::Context, tray_shown: bool) {
+        if !tray_shown || self.window_parked {
+            return;
+        }
+        if self.lyrics_outlive_window() {
+            self.park_window(ctx);
+        } else {
+            self.hide_intent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// The floating lyrics of a parked window closed: nothing on screen
+    /// needs the window any more, so it finishes going to the tray and the
+    /// app runs without one. Without a tray item it comes back instead.
+    fn floating_lyrics_closed(&mut self, ctx: &egui::Context, tray_shown: bool) {
+        if !self.window_parked {
+            return;
+        }
+        if tray_shown {
+            self.hide_intent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.unpark_window(ctx);
+        }
     }
 
     /// Runs without a window from the start. The macOS menu-bar item is
@@ -6011,7 +6083,7 @@ impl App {
             let action = match event {
                 Event::Show => Action::ShowWindow,
                 Event::Toggle | Event::Menu(TRAY_SHOW) => {
-                    if self.window_hidden {
+                    if self.window_out_of_sight() {
                         Action::ShowWindow
                     } else {
                         Action::HideWindow
@@ -6127,7 +6199,7 @@ impl App {
                     continue;
                 }
             };
-            if in_window && self.window_hidden {
+            if in_window && self.window_out_of_sight() {
                 self.actions.push(Action::ShowWindow);
             }
             self.actions.push(action);
@@ -14186,6 +14258,8 @@ impl App {
                 self.show_lyrics_notch = !self.show_lyrics_notch;
                 if self.show_lyrics_notch {
                     self.request_lyrics();
+                } else {
+                    self.floating_lyrics_closed(ctx, self.tray_shown());
                 }
             }
             Action::ToggleFriendsPanel => {
@@ -14523,6 +14597,8 @@ impl App {
                 if self.window_hidden {
                     // No window exists; the outer loop creates one.
                     self.wants_show = true;
+                } else if self.window_parked {
+                    self.unpark_window(ctx);
                 } else if fastframe_shell::window::raise_on_compositor() {
                     // Wayland drops a window's own request for focus; niri
                     // focuses it on request, switching to its workspace.
@@ -14535,16 +14611,7 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
             }
-            Action::HideWindow => {
-                if self
-                    .tray
-                    .as_ref()
-                    .is_some_and(fastframe_tray::Tray::is_shown)
-                {
-                    self.hide_intent = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
+            Action::HideWindow => self.hide_window(ctx, self.tray_shown()),
             Action::EnablePlayback => {
                 let free = self
                     .user
@@ -15309,7 +15376,7 @@ impl App {
         #[cfg(target_os = "macos")]
         self.sync_dock_icon(ctx);
         let close_requested = ctx.input(|input| input.viewport().close_requested());
-        self.note_close_request(close_requested, self.hides_to_tray());
+        self.answer_close_request(ctx, close_requested, self.hides_to_tray());
         self.schedule_next_pass(ctx);
     }
 
@@ -15325,12 +15392,34 @@ impl App {
         }
     }
 
+    /// A close that would go to the tray hides the window instead while
+    /// the floating lyrics are open, so they stay on screen; any other
+    /// close is noted as before.
+    fn answer_close_request(
+        &mut self,
+        ctx: &egui::Context,
+        close_requested: bool,
+        hides_to_tray: bool,
+    ) {
+        if close_requested
+            && hides_to_tray
+            && !self.quit_requested
+            && !self.switch_intent
+            && self.lyrics_outlive_window()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.park_window(ctx);
+        } else {
+            self.note_close_request(close_requested, hides_to_tray);
+        }
+    }
+
     /// Follows the open window's size, position and maximized state, so the
     /// next window of its kind opens as it was left. Not while one window
     /// switches to the other, whose closing frames describe the window going
     /// away, nor while fullscreen lyrics own the main window.
     fn remember_geometry(&mut self, ctx: &egui::Context) {
-        if self.window_hidden || self.switch_intent {
+        if self.window_out_of_sight() || self.switch_intent {
             return;
         }
         if self.settings.winamp_window {
@@ -15348,7 +15437,7 @@ impl App {
     /// maximized, full screen or switching to the other one.
     #[cfg(any(windows, test))]
     fn refit_undersized_window(&mut self, ctx: &egui::Context) {
-        if self.window_hidden
+        if self.window_out_of_sight()
             || self.switch_intent
             || self.settings.winamp_window
             || self.lyrics_fullscreen.is_some()
@@ -15461,8 +15550,8 @@ impl App {
     /// system is about to do.
     fn sync_power(&mut self, ctx: &egui::Context) {
         let conditions = self.power.conditions();
-        let shown =
-            !self.window_hidden && !ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        let shown = !self.window_out_of_sight()
+            && !ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
         let budget = crate::power::budget(conditions, shown, focused);
         if budget != self.budget {
@@ -26909,6 +26998,129 @@ mod tests {
         app.quit_requested = true;
         app.note_close_request(true, true);
         assert_eq!(app.closed(), Closed::Quit, "Quit from the tray wins");
+    }
+
+    /// The commands a pass sends the main window.
+    fn root_commands(
+        ctx: &egui::Context,
+        mut pass: impl FnMut(&egui::Context),
+    ) -> Vec<egui::ViewportCommand> {
+        let mut output = ctx.run_ui(Default::default(), |ui| pass(ui.ctx()));
+        output.textures_delta.clear();
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .clone()
+    }
+
+    /// Going to the tray with the floating lyrics open hides the main window
+    /// instead of closing it, because the lyrics are drawn by it and would
+    /// close with it. Without them, on Wayland (which cannot hide a window),
+    /// in the mini player, without a tray, or on Quit, a close is unchanged.
+    #[test]
+    fn closing_to_the_tray_keeps_the_floating_lyrics_on_screen() {
+        use egui::ViewportCommand;
+        use fastframe_shell::{Closed, Resident};
+        let ctx = egui::Context::default();
+
+        let mut app = headless_app();
+        app.show_lyrics_notch = true;
+        let commands = root_commands(&ctx, |ctx| app.answer_close_request(ctx, true, true));
+        assert!(app.window_parked && !app.hide_intent);
+        assert!(commands.contains(&ViewportCommand::CancelClose));
+        assert!(commands.contains(&ViewportCommand::Visible(false)));
+
+        for (case, setup) in [
+            (
+                "no floating lyrics",
+                (|app: &mut App| app.show_lyrics_notch = false) as fn(&mut App),
+            ),
+            ("Wayland", |app: &mut App| {
+                app.window_level_supported = false
+            }),
+            ("the mini player", |app: &mut App| {
+                app.settings.winamp_window = true
+            }),
+        ] {
+            let mut app = headless_app();
+            app.show_lyrics_notch = true;
+            setup(&mut app);
+            let commands = root_commands(&ctx, |ctx| app.answer_close_request(ctx, true, true));
+            assert!(!app.window_parked, "{case}");
+            assert!(!commands.contains(&ViewportCommand::CancelClose), "{case}");
+            assert_eq!(app.closed(), Closed::Hide, "{case}: closes to the tray");
+        }
+
+        let mut app = headless_app();
+        app.show_lyrics_notch = true;
+        root_commands(&ctx, |ctx| app.answer_close_request(ctx, true, false));
+        assert!(!app.window_parked);
+        assert_eq!(app.closed(), Closed::Quit, "no tray to hide in");
+
+        let mut app = headless_app();
+        app.show_lyrics_notch = true;
+        app.quit_requested = true;
+        root_commands(&ctx, |ctx| app.answer_close_request(ctx, true, true));
+        assert!(!app.window_parked);
+        assert_eq!(app.closed(), Closed::Quit, "Quit wins");
+
+        let mut app = headless_app();
+        app.show_lyrics_notch = true;
+        root_commands(&ctx, |ctx| app.answer_close_request(ctx, false, true));
+        assert!(!app.window_parked, "nothing asked to close");
+
+        // A new window, or none, is never a parked one.
+        app.window_parked = true;
+        Resident::window_gone(&mut app);
+        assert!(!app.window_parked);
+    }
+
+    /// A window hidden behind the floating lyrics comes back from the tray
+    /// like a closed one, and closing the lyrics finishes the trip to the
+    /// tray, so no hidden window outlives what it was kept for. Without a
+    /// tray item to come back from, the window comes back instead.
+    #[test]
+    fn a_parked_window_returns_from_the_tray_and_leaves_with_its_lyrics() {
+        use egui::ViewportCommand;
+        use fastframe_shell::{Closed, Resident};
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.show_lyrics_notch = true;
+
+        let commands = root_commands(&ctx, |ctx| app.hide_window(ctx, true));
+        assert!(app.window_parked && app.window_out_of_sight());
+        assert!(commands.contains(&ViewportCommand::Visible(false)));
+        assert!(!commands.contains(&ViewportCommand::Close));
+        let again = root_commands(&ctx, |ctx| app.hide_window(ctx, true));
+        assert!(again.is_empty(), "already hidden");
+
+        let commands = root_commands(&ctx, |ctx| app.apply(Action::ShowWindow, ctx));
+        assert!(!app.window_parked && !app.wants_show);
+        assert!(commands.contains(&ViewportCommand::Visible(true)));
+        assert!(commands.contains(&ViewportCommand::Focus));
+
+        root_commands(&ctx, |ctx| app.hide_window(ctx, true));
+        app.show_lyrics_notch = false;
+        let commands = root_commands(&ctx, |ctx| app.floating_lyrics_closed(ctx, true));
+        assert!(commands.contains(&ViewportCommand::Close));
+        assert_eq!(
+            app.closed(),
+            Closed::Hide,
+            "on to the tray, without a window"
+        );
+
+        let mut app = headless_app();
+        app.show_lyrics_notch = true;
+        root_commands(&ctx, |ctx| app.hide_window(ctx, true));
+        // The tests have no tray item: the window comes back.
+        let commands = root_commands(&ctx, |ctx| app.apply(Action::ToggleLyricsNotch, ctx));
+        assert!(!app.show_lyrics_notch && !app.window_parked && !app.hide_intent);
+        assert!(commands.contains(&ViewportCommand::Visible(true)));
+
+        let commands = root_commands(&ctx, |ctx| app.hide_window(ctx, false));
+        assert!(
+            commands.is_empty() && !app.window_parked,
+            "no tray item to come back from"
+        );
     }
 
     /// A SIGTERM quits the way the Quit command does, so the shutdown stops
