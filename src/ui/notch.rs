@@ -808,117 +808,112 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut toggle_pin = false;
     let mut animating = false;
 
-    ctx.show_viewport_immediate(
-        ViewportId::from_hash_of("spotifast-lyrics-notch"),
-        builder,
-        |ui, _class| {
-            let v_ctx = ui.ctx().clone();
-            if v_ctx.input(|i| i.viewport().close_requested()) {
-                emitted_actions.push(Action::ToggleLyricsNotch);
-            }
-            handle_overlay_keys(&v_ctx, ui_state, can_control, &mut emitted_actions);
+    ctx.show_viewport_immediate(overlay_viewport_id(), builder, |ui, _class| {
+        let v_ctx = ui.ctx().clone();
+        if v_ctx.input(|i| i.viewport().close_requested()) {
+            emitted_actions.push(Action::ToggleLyricsNotch);
+        }
+        handle_overlay_keys(&v_ctx, ui_state, can_control, &mut emitted_actions);
 
-            if ui_state.last_free_mode != ui_state.free_mode {
-                v_ctx.send_viewport_cmd(ViewportCommand::Resizable(ui_state.free_mode));
-                if ui_state.free_mode {
-                    v_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN_SIZE));
-                    v_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(MINI_MAX_SIZE));
-                    // Reopen wherever the user last left it — this session, or
-                    // (saved to disk by `eframe`) a previous one. Only the very
-                    // first time the mini player is ever opened does
-                    // `mini_geometry` come up empty and fall back to a centred
-                    // default size/position.
-                    let (size, pos) = ui_state.mini_geometry.unwrap_or_else(|| {
-                        (
-                            MINI_DEFAULT_SIZE,
-                            centered_top_position(monitor_size, MINI_DEFAULT_SIZE)
-                                + vec2(0.0, 40.0),
-                        )
-                    });
-                    v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                    v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-                    ui_state.mini_geometry = Some((size, pos));
-                    ui_state.geometry_hold = 3;
-                    ui_state.scroll_initialized = false;
-                    ui_state.last_hover = Some(now_instant);
-                } else {
-                    ui_state.last_size = None;
-                    ui_state.last_pos = None;
-                }
-                ui_state.last_free_mode = ui_state.free_mode;
-            }
-
-            if ui_state.last_always_on_top != ui_state.always_on_top {
-                let target_level = if ui_state.free_mode && !ui_state.always_on_top {
-                    egui::WindowLevel::Normal
-                } else {
-                    egui::WindowLevel::AlwaysOnTop
-                };
-                v_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(target_level));
-                ui_state.last_always_on_top = ui_state.always_on_top;
-            }
-
+        if ui_state.last_free_mode != ui_state.free_mode {
+            v_ctx.send_viewport_cmd(ViewportCommand::Resizable(ui_state.free_mode));
             if ui_state.free_mode {
-                animating = draw_mini_player(
-                    ui,
-                    &v_ctx,
-                    now_instant,
-                    now_playing.as_ref(),
-                    lyrics,
-                    tint,
-                    ui_state,
-                    &mut emitted_actions,
-                    &mut toggle_free_mode,
-                    &mut toggle_pin,
-                );
-                if animating {
-                    // Vsync-paced repaint of the overlay itself; the timer-based
-                    // request below stays as a fallback.
-                    v_ctx.request_repaint();
-                }
-                // Keep `mini_geometry` in lockstep with what the OS actually
-                // reports this frame (a user drag or a corner-resize), not just
-                // the commands we last sent — so the moment the window closes
-                // (or the app does) the geometry we persist below is the real,
-                // current one. Right after a size and position were sent the
-                // window still reports its old (pinned notch) rectangle, so
-                // those first frames keep the geometry that was asked for.
-                if ui_state.geometry_hold > 0 {
-                    ui_state.geometry_hold -= 1;
-                } else if let Some(rect) = v_ctx.input(|i| i.viewport().inner_rect) {
-                    ui_state.mini_geometry = Some((rect.size(), rect.min));
-                }
+                v_ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MINI_MIN_SIZE));
+                v_ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(MINI_MAX_SIZE));
+                // Reopen wherever the user last left it — this session, or
+                // (saved to disk by `eframe`) a previous one. Only the very
+                // first time the mini player is ever opened does
+                // `mini_geometry` come up empty and fall back to a centred
+                // default size/position.
+                let (size, pos) = ui_state.mini_geometry.unwrap_or_else(|| {
+                    (
+                        MINI_DEFAULT_SIZE,
+                        centered_top_position(monitor_size, MINI_DEFAULT_SIZE) + vec2(0.0, 40.0),
+                    )
+                });
+                v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                ui_state.mini_geometry = Some((size, pos));
+                ui_state.geometry_hold = 3;
+                ui_state.scroll_initialized = false;
+                ui_state.last_hover = Some(now_instant);
             } else {
-                if ui_state.last_size != Some(pinned_size) {
-                    v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(pinned_size));
-                    ui_state.last_size = Some(pinned_size);
-                }
-                if ui_state.last_pos != Some(pinned_pos) {
-                    v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pinned_pos));
-                    ui_state.last_pos = Some(pinned_pos);
-                }
-                next_hovered =
-                    v_ctx.pointer_hover_pos().is_some() || ui.rect_contains_pointer(ui.max_rect());
-
-                let translated = match lyrics {
-                    Loadable::Loaded(Some(l)) => ui_state.translated_lines_for(
-                        now_playing.as_ref().map(|n| n.uri.as_str()),
-                        l.lines.len(),
-                    ),
-                    _ => None,
-                };
-                draw_pinned_notch(
-                    ui,
-                    now_playing.as_ref(),
-                    lyrics,
-                    translated,
-                    ui_state.expanded,
-                    &mut emitted_actions,
-                    &mut toggle_free_mode,
-                );
+                ui_state.last_size = None;
+                ui_state.last_pos = None;
             }
-        },
-    );
+            ui_state.last_free_mode = ui_state.free_mode;
+        }
+
+        if ui_state.last_always_on_top != ui_state.always_on_top {
+            let target_level = if ui_state.free_mode && !ui_state.always_on_top {
+                egui::WindowLevel::Normal
+            } else {
+                egui::WindowLevel::AlwaysOnTop
+            };
+            v_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(target_level));
+            ui_state.last_always_on_top = ui_state.always_on_top;
+        }
+
+        if ui_state.free_mode {
+            animating = draw_mini_player(
+                ui,
+                &v_ctx,
+                now_instant,
+                now_playing.as_ref(),
+                lyrics,
+                tint,
+                ui_state,
+                &mut emitted_actions,
+                &mut toggle_free_mode,
+                &mut toggle_pin,
+            );
+            if animating {
+                // Vsync-paced repaint of the overlay itself; the timer-based
+                // request below stays as a fallback.
+                v_ctx.request_repaint();
+            }
+            // Keep `mini_geometry` in lockstep with what the OS actually
+            // reports this frame (a user drag or a corner-resize), not just
+            // the commands we last sent — so the moment the window closes
+            // (or the app does) the geometry we persist below is the real,
+            // current one. Right after a size and position were sent the
+            // window still reports its old (pinned notch) rectangle, so
+            // those first frames keep the geometry that was asked for.
+            if ui_state.geometry_hold > 0 {
+                ui_state.geometry_hold -= 1;
+            } else if let Some(rect) = v_ctx.input(|i| i.viewport().inner_rect) {
+                ui_state.mini_geometry = Some((rect.size(), rect.min));
+            }
+        } else {
+            if ui_state.last_size != Some(pinned_size) {
+                v_ctx.send_viewport_cmd(ViewportCommand::InnerSize(pinned_size));
+                ui_state.last_size = Some(pinned_size);
+            }
+            if ui_state.last_pos != Some(pinned_pos) {
+                v_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pinned_pos));
+                ui_state.last_pos = Some(pinned_pos);
+            }
+            next_hovered =
+                v_ctx.pointer_hover_pos().is_some() || ui.rect_contains_pointer(ui.max_rect());
+
+            let translated = match lyrics {
+                Loadable::Loaded(Some(l)) => ui_state.translated_lines_for(
+                    now_playing.as_ref().map(|n| n.uri.as_str()),
+                    l.lines.len(),
+                ),
+                _ => None,
+            };
+            draw_pinned_notch(
+                ui,
+                now_playing.as_ref(),
+                lyrics,
+                translated,
+                ui_state.expanded,
+                &mut emitted_actions,
+                &mut toggle_free_mode,
+            );
+        }
+    });
 
     if toggle_free_mode {
         ui_state.free_mode = !ui_state.free_mode;
@@ -976,8 +971,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         now_instant,
     ) {
         ctx.request_repaint_after(wake);
+        // The overlay's own window asks too: while the main window is
+        // hidden in the tray, eframe holds that window's repaints to ten a
+        // second, which would stutter the overlay's animations.
+        ctx.request_repaint_after_for(wake, overlay_viewport_id());
     }
     app.actions.extend(emitted_actions);
+}
+
+/// The floating lyrics' window.
+fn overlay_viewport_id() -> ViewportId {
+    ViewportId::from_hash_of("spotifast-lyrics-notch")
 }
 
 /// The first frame this run: seed from whatever was saved last time (mode,
