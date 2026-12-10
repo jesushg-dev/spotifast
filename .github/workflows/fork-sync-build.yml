@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -85,7 +85,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows Release Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: spotifast-windows-x64
           path: |
@@ -94,11 +94,44 @@ jobs:
           retention-days: 30
 
       - name: Publish to GitHub Release (latest)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: latest
+          target_commitish: ${{ github.sha }}
           name: "Spotifast Fork (Latest)"
           body: "Automated Windows x64 build with Lyrics Notch."
           files: |
             dist/*.msi
             dist/*.zip
+
+      # Publishing to the existing release leaves its tag where it was: move
+      # it to the commit this build came from, so the release's source links
+      # match its installer. After the upload, so a failed one moves nothing.
+      - name: Point the latest tag at this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/git/refs/tags/latest" -f sha="$env:GITHUB_SHA" -F force=true --silent
+          if ($LASTEXITCODE -ne 0) {
+            gh api -X POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/latest" -f sha="$env:GITHUB_SHA" --silent
+          }
+
+      # Uploading never removes anything, so an installer named for an older
+      # version would stay next to the new one. Runs after the upload, so the
+      # release always has an installer.
+      - name: Remove files left by older builds
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $built = Get-ChildItem dist\*.msi, dist\*.zip | ForEach-Object Name
+          $published = gh release view latest --repo $env:GITHUB_REPOSITORY --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($asset in $published) {
+            if ($built -notcontains $asset) {
+              Write-Host "Removing $asset"
+              gh release delete-asset latest $asset --repo $env:GITHUB_REPOSITORY --yes
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
