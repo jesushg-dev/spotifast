@@ -43,13 +43,14 @@ use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin,
     Modifiers, Painter, Pos2, Rect, ResizeDirection, Response, RichText, Sense, Shape, Stroke, Ui,
     Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2,
-    text::{LayoutJob, TextFormat, TextWrapping},
+    text::{ByteIndex, LayoutJob, LayoutSection, TextFormat, TextWrapping},
     vec2,
 };
 
 use crate::app::{App, NowPlaying};
-use crate::lyrics::{Line, Lyrics};
+use crate::lyrics::{Line, Lyrics, Word};
 use crate::model::{Action, Loadable};
+use crate::ui::lyrics::{next_fill, word_fill, word_until};
 
 const COLLAPSED_SIZE: Vec2 = vec2(440.0, 54.0);
 const EXPANDED_SIZE: Vec2 = vec2(480.0, 108.0);
@@ -69,6 +70,9 @@ const PLAYING_REPAINT_CEILING: Duration = Duration::from_secs(1);
 const NOTCH_PRIMARY_SIZE: f32 = 14.5;
 const NOTCH_PRIMARY_MIN_SIZE: f32 = 11.0;
 const NOTCH_UPCOMING_SIZE: f32 = 11.5;
+/// The words already sung, and those still to come in the same line.
+const NOTCH_SUNG: Color32 = Color32::from_rgb(245, 246, 250);
+const NOTCH_UNSUNG: Color32 = Color32::from_rgb(142, 146, 156);
 const NOTCH_UPCOMING_MIN_SIZE: f32 = 10.0;
 /// Height of the pinned notch's row of controls.
 const NOTCH_CONTROLS_H: f32 = 34.0;
@@ -576,7 +580,73 @@ impl NotchUiState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LyricChunk {
     at_ms: u32,
-    text: String,
+    /// When the next chunk starts, which ends this one's last word. `None`
+    /// after the last line.
+    until_ms: Option<u32>,
+    /// The words shown, with their own times when the lyrics have them.
+    line: Line,
+}
+
+impl LyricChunk {
+    /// A chunk timed as a whole, without times for its words.
+    fn untimed(at_ms: u32, text: &str) -> Self {
+        Self {
+            at_ms,
+            until_ms: None,
+            line: Line {
+                at_ms: Some(at_ms),
+                text: text.to_string(),
+                words: Vec::new(),
+            },
+        }
+    }
+
+    /// How far each word has filled at `position_ms`, from 0 to 1, in order.
+    /// Empty for a chunk timed as a whole.
+    fn fills(&self, position_ms: u32, reduced: bool) -> Vec<f32> {
+        (0..self.line.words.len())
+            .map(|index| {
+                word_fill(
+                    self.line.words[index].at_ms,
+                    word_until(&self.line, index, self.until_ms, reduced),
+                    position_ms,
+                )
+            })
+            .collect()
+    }
+
+    /// The text cut at its words, each in the colour `color_of` gives its
+    /// index. One piece, coloured as word 0, when the words have no times.
+    fn job(&self, format: &TextFormat, color_of: impl Fn(usize) -> Color32) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        let colored = |color| TextFormat {
+            color,
+            ..format.clone()
+        };
+        let mut start = 0;
+        for index in 0..self.line.words.len() {
+            let end = self.line.word_end(index);
+            // Offsets that do not cut this text: show it whole instead.
+            let Some(piece) = self.line.text.get(start..end) else {
+                return LayoutJob::single_section(self.line.text.clone(), colored(color_of(0)));
+            };
+            if piece.is_empty() {
+                continue;
+            }
+            // Not `append`, which joins words of one colour: the cuts would
+            // move as the words fill, and the line could wrap elsewhere.
+            job.text.push_str(piece);
+            job.sections.push(LayoutSection::new(
+                ByteIndex(start)..ByteIndex(end),
+                colored(color_of(index)),
+            ));
+            start = end;
+        }
+        if self.line.words.is_empty() {
+            job.append(&self.line.text, 0.0, colored(color_of(0)));
+        }
+        job
+    }
 }
 
 /// Computes the top-center screen position (`Y = 0`) for the pinned notch.
@@ -615,18 +685,12 @@ pub fn max_chars(stage_w: f32, stage_h: f32, font_scale: f32) -> usize {
 fn split_chunk(at_ms: u32, text: &str, end_ms: u32, max_len: usize, out: &mut Vec<LyricChunk>) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        out.push(LyricChunk {
-            at_ms,
-            text: "♪".to_string(),
-        });
+        out.push(LyricChunk::untimed(at_ms, "♪"));
         return;
     }
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     if trimmed.chars().count() <= max_len || words.len() < 2 {
-        out.push(LyricChunk {
-            at_ms,
-            text: trimmed.to_string(),
-        });
+        out.push(LyricChunk::untimed(at_ms, trimmed));
         return;
     }
 
@@ -656,14 +720,126 @@ fn split_chunk(at_ms: u32, text: &str, end_ms: u32, max_len: usize, out: &mut Ve
     split_chunk(mid_ms, &right, end_ms, max_len, out);
 }
 
+/// Whether `line` can fill word by word: its words have times, and it does
+/// not read right to left, where they would have to be reordered.
+fn fills_by_word(line: &Line) -> bool {
+    !line.words.is_empty() && !line.text.trim().is_empty() && !crate::bidi::is_rtl(&line.text)
+}
+
+/// Splits a line whose words have times like [`split_chunk`], but each piece
+/// starts when its first word is sung instead of at an estimate.
+fn split_timed_chunk(
+    line: &Line,
+    at_ms: u32,
+    until_ms: Option<u32>,
+    max_len: usize,
+    out: &mut Vec<LyricChunk>,
+) {
+    let trimmed = line.text.trim();
+    let lead = line.text.len() - line.text.trim_start().len();
+    let words: Vec<Word> = line
+        .words
+        .iter()
+        .map(|word| Word {
+            at_ms: word.at_ms,
+            start: word.start.saturating_sub(lead).min(trimmed.len()),
+        })
+        .collect();
+
+    // Break before a word that follows a space, never inside one that is
+    // timed by syllables.
+    let half = trimmed.len() / 2;
+    let cut = (trimmed.chars().count() > max_len)
+        .then(|| {
+            (1..words.len())
+                .filter(|&index| {
+                    let start = words[index].start;
+                    let (Some(left), Some(right)) = (trimmed.get(..start), trimmed.get(start..))
+                    else {
+                        return false;
+                    };
+                    !left.trim().is_empty()
+                        && !right.trim().is_empty()
+                        && (left.ends_with(char::is_whitespace)
+                            || right.starts_with(char::is_whitespace))
+                })
+                .min_by_key(|&index| words[index].start.abs_diff(half))
+        })
+        .flatten();
+    let Some(cut) = cut else {
+        out.push(LyricChunk {
+            at_ms,
+            until_ms,
+            line: Line {
+                at_ms: Some(at_ms),
+                text: trimmed.to_string(),
+                words,
+            },
+        });
+        return;
+    };
+
+    let start = words[cut].start;
+    // Chunks are searched by time, so they stay in order whatever the stamps say.
+    let mid_ms = words[cut]
+        .at_ms
+        .min(until_ms.unwrap_or(u32::MAX))
+        .max(at_ms);
+    let left = Line {
+        at_ms: Some(at_ms),
+        text: trimmed[..start].to_string(),
+        words: words[..cut].to_vec(),
+    };
+    let right = Line {
+        at_ms: Some(mid_ms),
+        text: trimmed[start..].to_string(),
+        words: words[cut..]
+            .iter()
+            .map(|word| Word {
+                at_ms: word.at_ms,
+                start: word.start - start,
+            })
+            .collect(),
+    };
+    split_timed_chunk(&left, at_ms, Some(mid_ms), max_len, out);
+    split_timed_chunk(&right, mid_ms, until_ms, max_len, out);
+}
+
+/// The line the pinned notch shows, when it fills word by word: not while a
+/// translation, whose words have no times, stands in for it.
+fn pinned_chunk(
+    now: Option<&NowPlaying>,
+    lyrics: &Loadable<Option<Lyrics>>,
+    translated: Option<&[String]>,
+) -> Option<LyricChunk> {
+    let now = now.filter(|now| !now.is_episode)?;
+    let Loadable::Loaded(Some(lyrics)) = lyrics else {
+        return None;
+    };
+    let index = lyrics.active_line(now.position_ms)?;
+    let line = lyrics.lines.get(index).filter(|line| fills_by_word(line))?;
+    let is_translated = translated
+        .filter(|lines| lines.len() == lyrics.lines.len())
+        .is_some_and(|lines| !lines[index].trim().is_empty());
+    if is_translated {
+        return None;
+    }
+    let until_ms = lyrics.lines.get(index + 1).and_then(|next| next.at_ms);
+    let mut out = Vec::with_capacity(1);
+    split_timed_chunk(line, line.at_ms?, until_ms, usize::MAX, &mut out);
+    out.pop()
+}
+
 fn build_chunks(lines: &[Line], max_len: usize) -> Vec<LyricChunk> {
     let mut out = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
         let start = line.at_ms.unwrap_or(0);
-        let end = lines
-            .get(i + 1)
-            .and_then(|next| next.at_ms)
-            .unwrap_or_else(|| start.saturating_add(4_000));
+        let next_at = lines.get(i + 1).and_then(|next| next.at_ms);
+        if line.at_ms.is_some() && fills_by_word(line) {
+            split_timed_chunk(line, start, next_at, max_len, &mut out);
+            continue;
+        }
+        let end = next_at.unwrap_or_else(|| start.saturating_add(4_000));
         split_chunk(start, &line.text, end, max_len, &mut out);
     }
     out
@@ -968,6 +1144,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         now_playing.as_ref(),
         lyrics,
         animating,
+        crate::motion::reduced(ctx),
         now_instant,
     ) {
         ctx.request_repaint_after(wake);
@@ -1049,7 +1226,8 @@ fn next_change_in(times: impl IntoIterator<Item = u32>, position_ms: u32) -> Opt
 }
 
 /// When the overlay next needs a frame: soon while something animates;
-/// otherwise when the next lyric line starts, as often as a visible progress
+/// otherwise while a word fills or when the next one or the next lyric line
+/// starts, as often as a visible progress
 /// bar moves, and at least once a second while a song plays. Paused and
 /// untouched, it asks for none.
 fn next_repaint(
@@ -1057,6 +1235,7 @@ fn next_repaint(
     now_playing: Option<&NowPlaying>,
     lyrics: &Loadable<Option<Lyrics>>,
     animating: bool,
+    reduced: bool,
     now: Instant,
 ) -> Option<Duration> {
     let mut wake: Option<Duration> = None;
@@ -1078,6 +1257,24 @@ fn next_repaint(
             None
         };
         if let Some(next) = next_line {
+            sooner(next);
+        }
+        let filling = if st.free_mode {
+            usize::try_from(active_chunk_index(&st.chunks, np.position_ms))
+                .ok()
+                .filter(|_| st.cached_synced)
+                .and_then(|index| st.chunks.get(index).cloned())
+        } else {
+            let lines = match lyrics {
+                Loadable::Loaded(Some(l)) => l.lines.len(),
+                _ => 0,
+            };
+            let translated = st.translated_lines_for(Some(&np.uri), lines);
+            pinned_chunk(Some(np), lyrics, translated)
+        };
+        if let Some(next) = filling
+            .and_then(|chunk| next_fill(&chunk.line, chunk.until_ms, np.position_ms, reduced))
+        {
             sooner(next);
         }
         let progress_shown = if st.free_mode {
@@ -1194,6 +1391,7 @@ fn draw_pinned_notch(
     toggle_free_mode: &mut bool,
 ) {
     let (primary_text, upcoming_text) = resolve_display_text(now_playing, lyrics, translated);
+    let timed = pinned_chunk(now_playing, lyrics, translated);
     let is_playing = now_playing.is_some_and(|n| n.playing);
     let can_control = now_playing.is_some_and(|n| n.can_control);
     let progress = now_playing
@@ -1228,15 +1426,27 @@ fn draw_pinned_notch(
                 NOTCH_PRIMARY_MIN_SIZE,
                 width,
             );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&primary_text)
-                        .size(primary_size)
-                        .strong()
-                        .color(Color32::from_rgb(245, 246, 250)),
-                )
-                .truncate(),
-            );
+            let primary: egui::WidgetText = match (&timed, now_playing) {
+                (Some(chunk), Some(now)) => {
+                    let fills = chunk.fills(now.position_ms, crate::motion::reduced(ui.ctx()));
+                    let format = TextFormat {
+                        font_id: FontId::proportional(primary_size),
+                        ..Default::default()
+                    };
+                    chunk
+                        .job(&format, |word| {
+                            let fill = fills.get(word).copied().unwrap_or(1.0);
+                            lerp_color(NOTCH_UNSUNG, NOTCH_SUNG, fill)
+                        })
+                        .into()
+                }
+                _ => RichText::new(&primary_text)
+                    .size(primary_size)
+                    .strong()
+                    .color(NOTCH_SUNG)
+                    .into(),
+            };
+            ui.add(egui::Label::new(primary).truncate());
 
             if let Some(next_line) = &upcoming_text {
                 ui.add_space(3.0);
@@ -1811,25 +2021,33 @@ fn header_buttons(win_w: f32) -> &'static [HeaderButton] {
     &HEADER_BUTTONS[..count]
 }
 
+/// `chunk` laid out centred, each word in the colour `color_of` gives it.
+/// A chunk is always cut at the same words, sung or not, so it wraps the same.
 fn lyric_galley(
     painter: &Painter,
-    text: &str,
+    chunk: &LyricChunk,
     font_size: f32,
-    color: Color32,
     wrap_w: f32,
+    color_of: impl Fn(usize) -> Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    let mut job = LayoutJob::single_section(
-        text.to_owned(),
-        TextFormat {
+    let mut job = chunk.job(
+        &TextFormat {
             font_id: FontId::new(font_size, bold_family()),
-            color,
             line_height: Some(font_size * LINE_HEIGHT_EM),
             ..Default::default()
         },
+        color_of,
     );
     job.wrap.max_width = wrap_w;
     job.halign = Align::Center;
     painter.layout_job(job)
+}
+
+/// The opacity of a word `fill` sung, in a line at `alpha`: as quiet as an
+/// upcoming line until the song reaches it, so a line lighting up never dims.
+fn word_alpha(alpha: f32, fill: f32) -> f32 {
+    let quiet = alpha.min(ALPHA_FUTURE);
+    quiet + (alpha - quiet) * fill
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2517,14 +2735,17 @@ fn draw_lyrics_stage(
                 raw_lines
                     .iter()
                     .zip(translated)
-                    .map(|(orig, translated)| Line {
-                        at_ms: orig.at_ms,
+                    .map(|(orig, translated)| {
                         // A line the model left empty keeps its words.
-                        text: if translated.trim().is_empty() {
-                            orig.text.clone()
+                        if translated.trim().is_empty() {
+                            orig.clone()
                         } else {
-                            translated.clone()
-                        },
+                            Line {
+                                at_ms: orig.at_ms,
+                                text: translated.clone(),
+                                words: Vec::new(),
+                            }
+                        }
                     })
                     .collect()
             });
@@ -2609,7 +2830,7 @@ fn draw_lyrics_stage(
         ui_state.slots.clear();
         let mut cursor_y = 0.0_f32;
         for ch in &ui_state.chunks {
-            let g = lyric_galley(&stage_painter, &ch.text, font_size, Color32::WHITE, wrap_w);
+            let g = lyric_galley(&stage_painter, ch, font_size, wrap_w, |_| Color32::WHITE);
             let h = g.size().y + line_pad * 2.0;
             ui_state.slots.push((cursor_y, h));
             cursor_y += h;
@@ -2722,15 +2943,20 @@ fn draw_lyrics_stage(
 
         // `transform: scale(s)`: lay the text out at s·font with s·wrap so the
         // wrapping is identical to the full-size layout, then centre it in the
-        // slot. The galley is always white; opacity is applied when painting, so
-        // alpha changes never invalidate the cached layout.
-        let galley = lyric_galley(
-            &stage_painter,
-            &ui_state.chunks[i].text,
-            fs,
-            Color32::WHITE,
-            wrap_w * s_q,
-        );
+        // slot. The galley is white and opacity is applied when painting, so
+        // alpha changes never invalidate the cached layout. Only the words of
+        // the line being sung carry an opacity of their own.
+        let chunk = &ui_state.chunks[i];
+        let fills = if is_active {
+            chunk.fills(position_ms, crate::motion::reduced(stage_ui.ctx()))
+        } else {
+            Vec::new()
+        };
+        let galley = lyric_galley(&stage_painter, chunk, fs, wrap_w * s_q, |word| {
+            fills
+                .get(word)
+                .map_or(Color32::WHITE, |&fill| white(word_alpha(alpha, fill)))
+        });
         let gh = galley.size().y;
         let text_y = y + (slot_h - gh) * 0.5;
 
@@ -2759,11 +2985,14 @@ fn draw_lyrics_stage(
                 Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
             );
         }
-        stage_painter.galley_with_override_text_color(
-            pos2(stage_rect.center().x, text_y),
-            galley,
-            white(alpha * mask),
-        );
+        let at = pos2(stage_rect.center().x, text_y);
+        if fills.is_empty() {
+            stage_painter.galley_with_override_text_color(at, galley, white(alpha * mask));
+        } else {
+            stage_painter.add(
+                egui::epaint::TextShape::new(at, galley, Color32::WHITE).with_opacity_factor(mask),
+            );
+        }
     }
 
     animating
@@ -3146,14 +3375,17 @@ mod tests {
                 Line {
                     at_ms: Some(5_000),
                     text: "First line".into(),
+                    ..Line::default()
                 },
                 Line {
                     at_ms: Some(12_000),
                     text: "Second active line".into(),
+                    ..Line::default()
                 },
                 Line {
                     at_ms: Some(18_000),
                     text: "Third upcoming line".into(),
+                    ..Line::default()
                 },
             ],
             synced: true,
@@ -3172,10 +3404,12 @@ mod tests {
                 at_ms: Some(1_000),
                 text: "A very long line that keeps going just to show how the text splits cleanly"
                     .into(),
+                ..Line::default()
             },
             Line {
                 at_ms: Some(11_000),
                 text: "Next".into(),
+                ..Line::default()
             },
         ];
         let chunks = build_chunks(&lines, 30);
@@ -3309,6 +3543,7 @@ mod tests {
             .map(|i| Line {
                 at_ms: Some(i * 4_000),
                 text: format!("Lyric line number {i} with some words"),
+                ..Line::default()
             })
             .collect();
         Loadable::Loaded(Some(Lyrics {
@@ -3580,14 +3815,17 @@ mod tests {
                 Line {
                     at_ms: Some(5_000),
                     text: "First line".into(),
+                    ..Line::default()
                 },
                 Line {
                     at_ms: Some(12_000),
                     text: "Second line".into(),
+                    ..Line::default()
                 },
                 Line {
                     at_ms: Some(18_000),
                     text: "Third line".into(),
+                    ..Line::default()
                 },
             ],
             synced: true,
@@ -3726,19 +3964,19 @@ mod tests {
 
         // Pinned and collapsed: nothing moves until the next line, at 32 s.
         assert_eq!(
-            next_repaint(&st, Some(&np), &lyrics, false, now),
+            next_repaint(&st, Some(&np), &lyrics, false, false, now),
             Some(Duration::from_millis(500))
         );
         // A line far off still gets the once-a-second frame.
         let early = sample_now_playing(28_100);
         assert_eq!(
-            next_repaint(&st, Some(&early), &lyrics, false, now),
+            next_repaint(&st, Some(&early), &lyrics, false, false, now),
             Some(PLAYING_REPAINT_CEILING)
         );
         // Expanded, the progress bar shows.
         st.expanded = true;
         assert_eq!(
-            next_repaint(&st, Some(&early), &lyrics, false, now),
+            next_repaint(&st, Some(&early), &lyrics, false, false, now),
             Some(PROGRESS_REPAINT_INTERVAL)
         );
         st.expanded = false;
@@ -3747,9 +3985,12 @@ mod tests {
             playing: false,
             ..sample_now_playing(31_500)
         };
-        assert_eq!(next_repaint(&st, Some(&paused), &lyrics, false, now), None);
         assert_eq!(
-            next_repaint(&st, Some(&paused), &lyrics, true, now),
+            next_repaint(&st, Some(&paused), &lyrics, false, false, now),
+            None
+        );
+        assert_eq!(
+            next_repaint(&st, Some(&paused), &lyrics, true, false, now),
             Some(ANIM_REPAINT_INTERVAL)
         );
     }
@@ -3767,6 +4008,7 @@ mod tests {
             lines: vec![Line {
                 at_ms: Some(0),
                 text: "Hola".into(),
+                ..Line::default()
             }],
             synced: true,
             instrumental: false,
@@ -3811,5 +4053,149 @@ mod tests {
         // With nothing failed the button turns translation off.
         st.click_translate();
         assert!(!st.translate_enabled);
+    }
+
+    /// "Never gonna give you up", a word every 500 ms from 1 s, then a line at 6 s.
+    fn word_timed_lyrics() -> Vec<Line> {
+        let text = "Never gonna give you up";
+        let words = [0, 6, 12, 17, 21]
+            .into_iter()
+            .zip(0..)
+            .map(|(start, index)| Word {
+                at_ms: 1_000 + index * 500,
+                start,
+            })
+            .collect();
+        vec![
+            Line {
+                at_ms: Some(1_000),
+                text: text.into(),
+                words,
+            },
+            Line {
+                at_ms: Some(6_000),
+                text: "Next".into(),
+                ..Line::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn a_split_line_starts_each_piece_when_its_first_word_is_sung() {
+        let chunks = build_chunks(&word_timed_lyrics(), 14);
+        let shown: Vec<_> = chunks
+            .iter()
+            .map(|c| (c.at_ms, c.until_ms, c.line.text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (1_000, Some(2_000), "Never gonna"),
+                (2_000, Some(6_000), "give you up"),
+                (6_000, None, "Next"),
+            ]
+        );
+        let starts: Vec<_> = chunks[1].line.words.iter().map(|w| w.start).collect();
+        assert_eq!(starts, [0, 5, 9], "offsets follow the piece's own text");
+    }
+
+    #[test]
+    fn a_word_timed_by_syllables_is_never_split() {
+        let line = Line {
+            at_ms: Some(0),
+            text: "unbelievable".into(),
+            words: vec![
+                Word { at_ms: 0, start: 0 },
+                Word {
+                    at_ms: 300,
+                    start: 2,
+                },
+            ],
+        };
+        let chunks = build_chunks(&[line], 4);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].line.text, "unbelievable");
+    }
+
+    #[test]
+    fn words_fill_in_order_and_keep_the_whole_text() {
+        let chunk = &build_chunks(&word_timed_lyrics(), 100)[0];
+        assert_eq!(chunk.fills(1_750, false), [1.0, 0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(chunk.fills(1_750, true), [1.0, 1.0, 0.0, 0.0, 0.0]);
+        let job = chunk.job(&TextFormat::default(), |_| Color32::WHITE);
+        assert_eq!(job.text, "Never gonna give you up");
+        assert_eq!(job.sections.len(), 5);
+        // A line lighting up is never quieter than it was while upcoming.
+        assert_eq!(word_alpha(ALPHA_FUTURE, 0.0), ALPHA_FUTURE);
+        assert_eq!(word_alpha(ALPHA_ACTIVE, 0.0), ALPHA_FUTURE);
+        assert_eq!(word_alpha(ALPHA_ACTIVE, 1.0), ALPHA_ACTIVE);
+    }
+
+    #[test]
+    fn the_pinned_notch_fills_only_the_original_words() {
+        let now = sample_now_playing(1_750);
+        let lyrics = Loadable::Loaded(Some(Lyrics {
+            lines: word_timed_lyrics(),
+            synced: true,
+            instrumental: false,
+        }));
+        let chunk = pinned_chunk(Some(&now), &lyrics, None).expect("timed words");
+        assert_eq!(chunk.line.text, "Never gonna give you up");
+        let translated = ["Nunca te voy a abandonar".to_string(), "Sigue".to_string()];
+        assert_eq!(pinned_chunk(Some(&now), &lyrics, Some(&translated)), None);
+        let plain = sample_lyrics();
+        assert_eq!(pinned_chunk(Some(&now), &plain, None), None);
+    }
+
+    #[test]
+    fn frames_come_quickly_only_while_a_word_fills() {
+        let lyrics = Loadable::Loaded(Some(Lyrics {
+            lines: word_timed_lyrics(),
+            synced: true,
+            instrumental: false,
+        }));
+        let at = Instant::now();
+        let pinned = NotchUiState::default();
+        let free = NotchUiState {
+            free_mode: true,
+            cached_synced: true,
+            chunks: build_chunks(&word_timed_lyrics(), 100),
+            ..NotchUiState::default()
+        };
+        for st in [&pinned, &free] {
+            let wake = |position, reduced| {
+                let np = sample_now_playing(position);
+                next_repaint(st, Some(&np), &lyrics, false, reduced, at)
+            };
+            assert_eq!(wake(1_750, false), Some(Duration::from_millis(33)));
+            // Without motion, only the next word's start needs a frame.
+            assert_eq!(wake(1_750, true), Some(Duration::from_millis(251)));
+            // The last word fills for 1.5 s, not until the next line.
+            assert_eq!(wake(4_600, false), Some(PLAYING_REPAINT_CEILING));
+        }
+    }
+
+    #[test]
+    fn the_mini_player_paints_the_words_as_they_fill() {
+        let ctx = egui::Context::default();
+        let lyrics = Loadable::Loaded(Some(Lyrics {
+            lines: word_timed_lyrics(),
+            synced: true,
+            instrumental: false,
+        }));
+        let mut st = NotchUiState {
+            free_mode: true,
+            ..NotchUiState::default()
+        };
+        let (_, painted, _) = run_mini(
+            &ctx,
+            &mut st,
+            Instant::now(),
+            Vec::new(),
+            &sample_now_playing(1_750),
+            &lyrics,
+        );
+        assert!(painted > 0);
+        assert_eq!(st.chunks.iter().flat_map(|c| &c.line.words).count(), 5);
     }
 }

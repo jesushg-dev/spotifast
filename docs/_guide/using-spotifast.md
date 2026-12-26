@@ -637,6 +637,8 @@ With the floating lyrics open (**Ctrl+Shift+L**), closing to the tray hides
 the window instead of removing it, so the lyrics stay on screen. The tray icon
 brings the window back, and closing the floating lyrics finishes going to the
 tray. Wayland cannot hide a window, so there the lyrics close with it.
+When the lyrics time each word, the floating line fills as it is sung; a
+translated line lights up whole.
 
 For the Winamp mini player, turn off **Show in taskbar** under
 **Settings > Mini player**, or **Show in taskbar** in its options menu.

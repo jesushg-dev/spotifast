@@ -192,7 +192,7 @@ fn scaled(galley: std::sync::Arc<egui::Galley>, scale: f32) -> std::sync::Arc<eg
 
 /// How much of a word the song has reached, from 0 to 1. A word fills over
 /// the time it takes, which is until the next word starts.
-fn word_fill(at_ms: u32, until_ms: u32, position_ms: u32) -> f32 {
+pub(super) fn word_fill(at_ms: u32, until_ms: u32, position_ms: u32) -> f32 {
     if position_ms <= at_ms {
         return 0.0;
     }
@@ -210,7 +210,7 @@ const LAST_WORD_MS: u32 = 1_500;
 /// When the word at `index` has filled: when the next word starts, or, for
 /// the last word, when the next line does at `until_ms`, `LAST_WORD_MS` at
 /// most. A word fills at once when the desktop asks for less motion.
-fn word_until(
+pub(super) fn word_until(
     line: &crate::lyrics::Line,
     index: usize,
     until_ms: Option<u32>,
@@ -232,7 +232,7 @@ const FILL_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 /// How long until `line` looks different at `position_ms`: a frame while a
 /// word fills, the time to the next word before it starts, and `None` once
 /// every word has filled, or for a line that does not fill.
-fn next_fill(
+pub(super) fn next_fill(
     line: &crate::lyrics::Line,
     until_ms: Option<u32>,
     position_ms: u32,
